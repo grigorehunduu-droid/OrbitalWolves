@@ -1,0 +1,96 @@
+package winter.orbitalwolves;
+
+import org.bukkit.Bukkit;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.entity.AbstractArrow;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Wolf;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityResurrectEvent;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.entity.CreatureSpawnEvent;
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
+
+public final class OrbitalWolves extends JavaPlugin implements Listener {
+
+    /** OrbitalPlus marks everything a strike spawns with this key. */
+    private static final NamespacedKey STRIKE = new NamespacedKey("orbitalplus", "strike_entity");
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+        getServer().getPluginManager().registerEvents(this, this);
+        PearlTrap trap = new PearlTrap(this);
+        getServer().getPluginManager().registerEvents(trap, this);
+        var cmd = getCommand("ptrap");
+        if (cmd != null) { cmd.setExecutor(trap); cmd.setTabCompleter(trap); }
+        nullRod = new NullRod(this);
+        getServer().getPluginManager().registerEvents(nullRod, this);
+        var nr = getCommand("nullrod");
+        if (nr != null) { nr.setExecutor(nullRod); nr.setTabCompleter(nullRod); }
+        weapons = new SecretWeapons(this, nullRod);
+        getServer().getPluginManager().registerEvents(weapons, this);
+        var sw = getCommand("sweapon");
+        if (sw != null) { sw.setExecutor(weapons); sw.setTabCompleter(weapons); }
+    }
+
+    private NullRod nullRod;
+    private SecretWeapons weapons;
+
+    @Override
+    public void onDisable() {
+        if (weapons != null) weapons.cleanup();
+        if (nullRod != null) nullRod.dismiss(null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onSpawn(CreatureSpawnEvent e) {
+        if (!(e.getEntity() instanceof Wolf wolf)) return;
+        // OrbitalPlus finishes setting the wolf up right after spawning it, so check one tick later.
+        Bukkit.getScheduler().runTask(this, () -> {
+            if (!wolf.isValid()) return;
+            if (!wolf.getPersistentDataContainer().has(STRIKE, PersistentDataType.BYTE)) return;
+            buff(wolf);
+        });
+    }
+
+    /**
+     * Railgun arrows ignore Totems of Undying. Runs last (MONITOR) so it also beats
+     * DeathTotem, which can turn a totem save back on from the inventory.
+     */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onResurrect(EntityResurrectEvent e) {
+        if (e.isCancelled() || !getConfig().getBoolean("railguns-bypass-totems", true)) return;
+        EntityDamageEvent last = e.getEntity().getLastDamageCause();
+        if (last == null) return;
+        Entity hit = last.getDamageSource().getDirectEntity();
+        if (hit == null && last instanceof EntityDamageByEntityEvent by) hit = by.getDamager();
+        if (hit instanceof AbstractArrow arrow
+                && arrow.getPersistentDataContainer().has(STRIKE, PersistentDataType.BYTE)) {
+            e.setCancelled(true);
+        }
+    }
+
+    private void buff(Wolf wolf) {
+        if (getConfig().getBoolean("armor", true)) {
+            wolf.getEquipment().setItem(EquipmentSlot.BODY, new ItemStack(Material.WOLF_ARMOR));
+            wolf.getEquipment().setDropChance(EquipmentSlot.BODY, 0f); // no free armor when it dies
+        }
+        int inf = PotionEffect.INFINITE_DURATION;
+        if (getConfig().getBoolean("invisibility", true))
+            wolf.addPotionEffect(new PotionEffect(PotionEffectType.INVISIBILITY, inf, 0, false, false));
+        int str = getConfig().getInt("strength-level", 2);
+        if (str > 0) wolf.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, inf, str - 1, false, false));
+        int spd = getConfig().getInt("speed-level", 2);
+        if (spd > 0) wolf.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, inf, spd - 1, false, false));
+    }
+}

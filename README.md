@@ -1,0 +1,30 @@
+﻿# OrbitalWolves
+
+Add-on for [OrbitalPlus](https://github.com/grigorehunduu-droid/OrbitalPlus).
+
+## What it does
+- **Orbital wolves**: wolves from the OrbitalPlus wolf strike get netherite wolf armor, invisibility, Strength and Speed.
+- **Railguns bypass totems**: OrbitalPlus railgun arrows ignore Totems of Undying.
+- **Orbital Null Rod** (`/nullrod [small|medium|large|mega|all] [player]`): aim, ender pearls rain from the sky, and a black fake player
+  ("Null", a Mannequin in max netherite) spawns where each pearl lands. Nulls fight like tamed wolves: they attack whoever hits you
+  and whoever you hit. Sneak + right-click sends them away. `/nullrod clear` removes all.
+- **Pearl trap refill** (`/ptrap [status|fill|on|off]`): keeps one ender pearl per online player floating in a bubble-column stasis
+  chamber at the spot set in `config.yml`. Only refills while the bubble column is there.
+- **Secret weapons** (`/sw give <weapon|all> [player]`, alias of `/sweapon`):
+  Black Hole Rod, Freeze Ray, Mirror Rod, Storm Rod, Trapdoor Rod, Chicken Curse, Ghost Cloak, Yeet Stick,
+  Item Magnet, Homing Swarm, Null Swarm Bomb, Swap Rod.
+
+Permissions (op by default): `orbitalwolves.nullrod`, `orbitalwolves.trap`, `orbitalwolves.weapons`.
+Everything is tunable in `config.yml`. Requires **OrbitalPlus**.
+## Build
+
+Needs **JDK 25** and the Paper 26.2 server jar (or `paper-api` 26.2).
+
+```
+javac --release 25 -encoding UTF-8 -cp paper-26.2.jar;libraries/* -d build src/**/*.java
+copy src\*.yml build\
+jar --create --file OrbitalWolves-1.0.0.jar -C build .
+```
+
+Or grab the ready jar from **Releases**, drop it in `plugins/` and restart.
+Made for **Paper 26.2**.

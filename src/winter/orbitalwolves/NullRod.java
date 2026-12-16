@@ -1,0 +1,508 @@
+package winter.orbitalwolves;
+
+import io.papermc.paper.datacomponent.item.ResolvableProfile;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import net.kyori.adventure.key.Key;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
+import org.bukkit.Bukkit;
+import org.bukkit.FluidCollisionMode;
+import org.bukkit.GameMode;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.entity.EnderPearl;
+import org.bukkit.event.entity.ProjectileHitEvent;
+import org.bukkit.util.Vector;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.Particle;
+import org.bukkit.Sound;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.damage.DamageSource;
+import org.bukkit.damage.DamageType;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.LivingEntity;
+import org.bukkit.entity.Mannequin;
+import org.bukkit.entity.Player;
+import org.bukkit.entity.Projectile;
+import org.bukkit.entity.Wolf;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.event.player.PlayerFishEvent;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.inventory.EntityEquipment;
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
+
+/**
+ * Orbital Null Rod: right-click summons fake players in max netherite.
+ * Each fake player is a Mannequin (the body you see) glued every tick to an
+ * invisible tamed wolf (the brain), so it follows you and fights exactly like a dog:
+ * it attacks whoever hits you and whoever you hit.
+ */
+final class NullRod implements Listener, CommandExecutor, TabCompleter {
+
+    static final class Pair {
+        final Wolf brain; final Mannequin body; final UUID owner;
+        boolean dropGear = true;   // mirrors never drop (their gear is a copy)
+        double damage = -1;        // -1 = use config damage
+        long expireAt = 0;         // 0 = stays until killed
+        Pair(Wolf brain, Mannequin body, UUID owner) { this.brain = brain; this.body = body; this.owner = owner; }
+    }
+
+    private final OrbitalWolves plugin;
+    private final NamespacedKey rodKey, sizeKey, pearlKey;
+    private final Map<UUID, Pair> byBrain = new HashMap<>();
+    private final Map<UUID, Pair> byBody = new HashMap<>();
+    private final Map<UUID, Long> cooldown = new HashMap<>();
+
+    NullRod(OrbitalWolves plugin) {
+        this.plugin = plugin;
+        this.rodKey = new NamespacedKey(plugin, "null_rod");
+        this.sizeKey = new NamespacedKey(plugin, "null_rod_size");
+        this.pearlKey = new NamespacedKey(plugin, "null_pearl");
+        Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 1L, 1L);
+    }
+
+    private ConfigurationSection cfg() {
+        ConfigurationSection c = plugin.getConfig().getConfigurationSection("null-rod");
+        return c != null ? c : plugin.getConfig().createSection("null-rod");
+    }
+
+    // ---------------------------------------------------------------- the rod
+
+    /** Rod sizes from config: name -> how many Nulls one use summons. */
+    Map<String, Integer> sizes() {
+        Map<String, Integer> out = new LinkedHashMap<>();
+        ConfigurationSection s = cfg().getConfigurationSection("sizes");
+        if (s != null) for (String k : s.getKeys(false)) out.put(k.toLowerCase(), Math.max(1, s.getInt(k)));
+        if (out.isEmpty()) { out.put("small", 3); out.put("medium", 6); out.put("large", 12); out.put("mega", 24); }
+        return out;
+    }
+
+    ItemStack rod(String size) {
+        int n = sizes().getOrDefault(size, 3);
+        String nice = size.substring(0, 1).toUpperCase() + size.substring(1);
+        ItemStack it = new ItemStack(Material.FISHING_ROD);
+        ItemMeta m = it.getItemMeta();
+        m.displayName(Component.text("Orbital Null Rod", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD)
+                .append(Component.text(" - ", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false))
+                .append(Component.text(nice, NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false))
+                .decoration(TextDecoration.ITALIC, false));
+        m.lore(List.of(
+                Component.text("Right-click: rain " + n + " null pearls", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("where you look. A Null spawns", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("where each pearl lands.", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("Sneak + right-click: send them away", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false)));
+        m.setEnchantmentGlintOverride(true);
+        m.setUnbreakable(true);
+        m.getPersistentDataContainer().set(rodKey, PersistentDataType.BYTE, (byte) 1);
+        m.getPersistentDataContainer().set(sizeKey, PersistentDataType.STRING, size);
+        it.setItemMeta(m);
+        return it;
+    }
+
+    private boolean isRod(ItemStack it) {
+        return it != null && it.hasItemMeta() && it.getItemMeta().getPersistentDataContainer().has(rodKey, PersistentDataType.BYTE);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onUse(PlayerInteractEvent e) {
+        if (e.getHand() != EquipmentSlot.HAND) return;
+        if (e.getAction() != Action.RIGHT_CLICK_AIR && e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        Player p = e.getPlayer();
+        if (!isRod(p.getInventory().getItemInMainHand())) return;
+        e.setCancelled(true); // no fishing bobber
+        if (p.isSneaking()) {
+            int n = dismiss(p.getUniqueId());
+            p.sendActionBar(Component.text("Sent away " + n + " fake player(s).", NamedTextColor.LIGHT_PURPLE));
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long wait = cooldown.getOrDefault(p.getUniqueId(), 0L) - now;
+        if (wait > 0) {
+            p.sendActionBar(Component.text("Null Rod recharging: " + (wait / 1000 + 1) + "s", NamedTextColor.RED));
+            return;
+        }
+        String size = p.getInventory().getItemInMainHand().getItemMeta().getPersistentDataContainer()
+                .getOrDefault(sizeKey, PersistentDataType.STRING, "small");
+        int alive = count(p.getUniqueId());
+        int cap = cfg().getInt("max-alive", 0);
+        int room = cap <= 0 ? Integer.MAX_VALUE : Math.max(0, cap - alive);
+        int n = Math.min(room, sizes().getOrDefault(size, 3));
+        if (n == 0) {
+            p.sendActionBar(Component.text("You already have the max Nulls.", NamedTextColor.RED));
+            return;
+        }
+        cooldown.put(p.getUniqueId(), now + cfg().getInt("cooldown-seconds", 5) * 1000L);
+
+        // Aim like the other orbital rods: the block you look at, up to target-range away.
+        Block tb = p.getTargetBlockExact(cfg().getInt("target-range", 300), FluidCollisionMode.NEVER);
+        Location center = tb != null ? tb.getLocation().add(0.5, 1, 0.5) : p.getLocation();
+        World w = center.getWorld();
+        double spread = 1.5 + Math.sqrt(n) * 1.2;
+        double top = Math.min(center.getY() + cfg().getDouble("pearl-height", 40), w.getMaxHeight() - 2);
+        int warn = cfg().getInt("warning-ticks", 20);
+
+        // Warning beam at the target.
+        for (double y = center.getY(); y < top; y += 1.5)
+            w.spawnParticle(Particle.REVERSE_PORTAL, center.getX(), y, center.getZ(), 4, 0.1, 0.1, 0.1, 0.01);
+        w.playSound(center, Sound.BLOCK_BEACON_ACTIVATE, 2f, 0.5f);
+        p.sendActionBar(Component.text("Null strike incoming: " + n + " pearl(s)", NamedTextColor.LIGHT_PURPLE));
+
+        String owner = p.getUniqueId().toString();
+        for (int i = 0; i < n; i++) {
+            long delay = warn + i * 2L;
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                ThreadLocalRandom r = ThreadLocalRandom.current();
+                double ang = r.nextDouble(Math.PI * 2), dist = Math.sqrt(r.nextDouble()) * spread;
+                Location from = new Location(w, center.getX() + Math.cos(ang) * dist, top, center.getZ() + Math.sin(ang) * dist);
+                w.spawn(from, EnderPearl.class, pearl -> {
+                    pearl.setVelocity(new Vector(0, -1.6, 0));
+                    pearl.getPersistentDataContainer().set(pearlKey, PersistentDataType.STRING, owner);
+                });
+                w.playSound(from, Sound.ENTITY_ENDER_PEARL_THROW, 1.5f, 0.6f);
+            }, delay);
+        }
+    }
+
+    /** A null pearl landed: no teleport, a Null appears there instead. */
+    @EventHandler
+    public void onPearlLand(ProjectileHitEvent e) {
+        if (!(e.getEntity() instanceof EnderPearl pearl)) return;
+        String o = pearl.getPersistentDataContainer().get(pearlKey, PersistentDataType.STRING);
+        if (o == null) return;
+        Location l = pearl.getLocation();
+        if (e.getHitBlock() != null) {
+            Block b = e.getHitBlock().getRelative(e.getHitBlockFace() != null ? e.getHitBlockFace() : BlockFace.UP);
+            for (int up = 0; up < 4 && !(b.isPassable() && b.getRelative(BlockFace.UP).isPassable()); up++) b = b.getRelative(BlockFace.UP);
+            l = b.getLocation().add(0.5, 0, 0.5);
+        }
+        pearl.remove();
+        World w = l.getWorld();
+        w.spawnParticle(Particle.PORTAL, l.clone().add(0, 1, 0), 80, 0.3, 0.9, 0.3, 1.0);
+        w.playSound(l, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 0.5f);
+        Player owner = Bukkit.getPlayer(UUID.fromString(o));
+        if (owner != null) summonNullAt(owner, l);
+    }
+
+    /** Spawn one Null at a spot (respects the cap) and let it jump the closest other player. */
+    Pair summonNullAt(Player owner, Location l) {
+        int cap = cfg().getInt("max-alive", 0);
+        if (cap > 0 && count(owner.getUniqueId()) >= cap) return null;
+        Pair pair = summon(owner, l);
+        if (!cfg().getBoolean("attack-nearby-on-landing", true)) return pair;
+        Player best = null;
+        double bestD = 12 * 12;
+        for (Player other : l.getWorld().getPlayers()) {
+            if (other.equals(owner) || other.getGameMode() == GameMode.CREATIVE || other.getGameMode() == GameMode.SPECTATOR) continue;
+            double d = other.getLocation().distanceSquared(l);
+            if (d < bestD) { bestD = d; best = other; }
+        }
+        if (best != null) pair.brain.setTarget(best);
+        return pair;
+    }
+
+    /** A fighter that looks exactly like 'of' (skin, name, gear) and hunts it. Owned by 'owner'. */
+    Pair mirror(Player owner, LivingEntity of, Location l, int seconds, double damage) {
+        ResolvableProfile prof;
+        String name = of.getName();
+        if (of instanceof Player tp) {
+            prof = ResolvableProfile.resolvableProfile().name(tp.getName()).uuid(tp.getUniqueId())
+                    .addProperties(tp.getPlayerProfile().getProperties()).build();
+        } else {
+            prof = ResolvableProfile.resolvableProfile().name(randomName()).uuid(UUID.randomUUID()).build();
+        }
+        EntityEquipment src = of.getEquipment();
+        ItemStack[] gear = src == null ? null : new ItemStack[]{
+                copy(src.getHelmet()), copy(src.getChestplate()), copy(src.getLeggings()), copy(src.getBoots()), copy(src.getItemInMainHand())};
+        Pair p = spawn(owner, l, prof, name, gear);
+        p.dropGear = false;
+        p.damage = damage;
+        p.expireAt = System.currentTimeMillis() + seconds * 1000L;
+        p.brain.setTarget(of);
+        return p;
+    }
+
+    private static ItemStack copy(ItemStack it) { return it == null ? null : it.clone(); }
+
+    /** True if e is the owner or one of the owner's Nulls/mirrors. */
+    boolean isFriendly(UUID owner, Entity e) {
+        if (e == null) return false;
+        if (e.getUniqueId().equals(owner)) return true;
+        Pair p = byBrain.get(e.getUniqueId());
+        if (p == null) p = byBody.get(e.getUniqueId());
+        return p != null && p.owner.equals(owner);
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onFish(PlayerFishEvent e) {
+        if (isRod(e.getPlayer().getInventory().getItemInMainHand())) e.setCancelled(true);
+    }
+
+    // ---------------------------------------------------------------- summoning
+
+    private static String randomName() {
+        ThreadLocalRandom r = ThreadLocalRandom.current();
+        String letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        int len = 5 + r.nextInt(7);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < len; i++) sb.append(letters.charAt(r.nextInt(letters.length())));
+        return sb.toString();
+    }
+
+    private static ItemStack gear(Material m, Object... enchLevels) {
+        ItemStack it = new ItemStack(m);
+        for (int i = 0; i + 1 < enchLevels.length; i += 2)
+            it.addUnsafeEnchantment((Enchantment) enchLevels[i], (Integer) enchLevels[i + 1]);
+        return it;
+    }
+
+    private Pair summon(Player owner, Location l) {
+        String name = randomName();
+        // Skin: any texture from the game itself, e.g. block/black_concrete = fully black. Empty = normal skin.
+        String tex = cfg().getString("skin-texture", "block/black_concrete");
+        var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
+        if (tex != null && !tex.isBlank())
+            profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
+        return spawn(owner, l, profile.build(), name, null);
+    }
+
+    /** gear = helmet, chest, legs, boots, hand (null = full max netherite). */
+    private Pair spawn(Player owner, Location l, ResolvableProfile skin, String name, ItemStack[] gear) {
+        int spd = cfg().getInt("speed-level", 2), str = cfg().getInt("strength-level", 2);
+        int inf = PotionEffect.INFINITE_DURATION;
+        Wolf brain = l.getWorld().spawn(l, Wolf.class, w -> {
+            w.setTamed(true);
+            w.setOwner(owner);
+            w.setInvisible(true);
+            w.setSilent(true);
+            w.setPersistent(false);
+            w.setAdult();
+            if (spd > 0) w.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, inf, spd - 1, false, false));
+            if (str > 0) w.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, inf, str - 1, false, false));
+        });
+        double hp = cfg().getDouble("health", 20.0);
+        Mannequin body = l.getWorld().spawn(l, Mannequin.class, m -> {
+            m.setProfile(skin);
+            m.customName(Component.text(name));
+            m.setCustomNameVisible(true);
+            try { m.setDescription(null); } catch (Throwable ignored) { m.setDescription(Component.empty()); }
+            m.setGravity(false);
+            m.setImmovable(true);
+            m.setPersistent(false);
+            var maxHp = m.getAttribute(Attribute.MAX_HEALTH);
+            if (maxHp != null) maxHp.setBaseValue(hp);
+            m.setHealth(hp);
+            EntityEquipment eq = m.getEquipment();
+            if (gear != null) {
+                eq.setHelmet(gear[0]); eq.setChestplate(gear[1]); eq.setLeggings(gear[2]); eq.setBoots(gear[3]); eq.setItemInMainHand(gear[4]);
+            } else {
+            eq.setHelmet(gear(Material.NETHERITE_HELMET, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3,
+                    Enchantment.MENDING, 1, Enchantment.RESPIRATION, 3, Enchantment.AQUA_AFFINITY, 1));
+            eq.setChestplate(gear(Material.NETHERITE_CHESTPLATE, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1));
+            eq.setLeggings(gear(Material.NETHERITE_LEGGINGS, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3,
+                    Enchantment.MENDING, 1, Enchantment.SWIFT_SNEAK, 3));
+            eq.setBoots(gear(Material.NETHERITE_BOOTS, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3,
+                    Enchantment.MENDING, 1, Enchantment.FEATHER_FALLING, 4, Enchantment.DEPTH_STRIDER, 3));
+            eq.setItemInMainHand(gear(Material.NETHERITE_SWORD, Enchantment.SHARPNESS, 5, Enchantment.FIRE_ASPECT, 2,
+                    Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1, Enchantment.LOOTING, 3, Enchantment.SWEEPING_EDGE, 3));
+            }
+            for (EquipmentSlot s : new EquipmentSlot[]{EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET, EquipmentSlot.HAND}) {
+                try { eq.setDropChance(s, 0f); } catch (Throwable ignored) { }
+            }
+            if (spd > 0) m.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, inf, spd - 1, false, false));
+            if (str > 0) m.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, inf, str - 1, false, false));
+        });
+        Pair pair = new Pair(brain, body, owner.getUniqueId());
+        byBrain.put(brain.getUniqueId(), pair);
+        byBody.put(body.getUniqueId(), pair);
+        return pair;
+    }
+
+    private int count(UUID owner) {
+        int n = 0;
+        for (Pair p : byBrain.values()) if (p.owner.equals(owner)) n++;
+        return n;
+    }
+
+    int dismiss(UUID owner) {
+        int n = 0;
+        for (Pair p : new ArrayList<>(byBrain.values())) {
+            if (owner != null && !p.owner.equals(owner)) continue;
+            p.body.getWorld().spawnParticle(Particle.PORTAL, p.body.getLocation().add(0, 1, 0), 40, 0.3, 0.8, 0.3, 0.5);
+            remove(p);
+            n++;
+        }
+        return n;
+    }
+
+    private void remove(Pair p) {
+        byBrain.remove(p.brain.getUniqueId());
+        byBody.remove(p.body.getUniqueId());
+        if (p.brain.isValid()) p.brain.remove();
+        if (p.body.isValid()) p.body.remove();
+    }
+
+    /** Glue each body to its brain. */
+    private void tick() {
+        for (Pair p : new ArrayList<>(byBrain.values())) {
+            if (!p.brain.isValid() || !p.body.isValid()) { remove(p); continue; }
+            if (p.expireAt > 0 && System.currentTimeMillis() > p.expireAt) {
+                p.body.getWorld().spawnParticle(Particle.PORTAL, p.body.getLocation().add(0, 1, 0), 40, 0.3, 0.8, 0.3, 0.5);
+                remove(p);
+                continue;
+            }
+            if (p.brain.isSitting()) p.brain.setSitting(false);
+            Location l = p.brain.getLocation();
+            l.setYaw(p.brain.getBodyYaw());
+            p.body.teleport(l);
+        }
+    }
+
+    // ---------------------------------------------------------------- combat
+
+    private static Entity source(Entity damager) {
+        if (damager instanceof Projectile pr && pr.getShooter() instanceof Entity e) return e;
+        return damager;
+    }
+
+    private boolean friendly(Pair p, Entity attacker) {
+        if (attacker == null) return false;
+        if (attacker.getUniqueId().equals(p.owner)) return true;
+        Pair other = byBrain.get(attacker.getUniqueId());
+        if (other == null) other = byBody.get(attacker.getUniqueId());
+        return other != null && other.owner.equals(p.owner);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onDamage(EntityDamageEvent e) {
+        Entity victim = e.getEntity();
+
+        // The brain does the hitting: swap the wolf bite for a netherite sword hit from the fake player.
+        if (e instanceof EntityDamageByEntityEvent by && byBrain.containsKey(by.getDamager().getUniqueId())) {
+            Pair p = byBrain.get(by.getDamager().getUniqueId());
+            e.setCancelled(true);
+            if (!(victim instanceof LivingEntity target) || friendly(p, victim)) return;
+            p.body.swingMainHand();
+            double dmg = p.damage >= 0 ? p.damage : cfg().getDouble("damage", 17.0);
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (!target.isValid() || !p.body.isValid()) return;
+                target.damage(dmg, DamageSource.builder(DamageType.MOB_ATTACK)
+                        .withCausingEntity(p.body).withDirectEntity(p.body).build());
+                target.setFireTicks(Math.max(target.getFireTicks(), 160)); // Fire Aspect II
+            });
+            return;
+        }
+
+        // Hits on the invisible brain go to the body instead. The brain itself never takes damage.
+        Pair asBrain = byBrain.get(victim.getUniqueId());
+        if (asBrain != null) {
+            e.setCancelled(true);
+            if (e instanceof EntityDamageByEntityEvent by) {
+                Entity attacker = source(by.getDamager());
+                if (!friendly(asBrain, attacker) && attacker instanceof LivingEntity le) {
+                    asBrain.body.damage(e.getDamage(), le);
+                }
+            }
+            return;
+        }
+
+        Pair asBody = byBody.get(victim.getUniqueId());
+        if (asBody != null) {
+            switch (e.getCause()) {
+                case SUFFOCATION, FALL, CRAMMING, DROWNING -> { e.setCancelled(true); return; }
+                default -> { }
+            }
+            if (e instanceof EntityDamageByEntityEvent by) {
+                Entity attacker = source(by.getDamager());
+                if (friendly(asBody, attacker)) { e.setCancelled(true); return; }
+                if (attacker instanceof LivingEntity le) asBody.brain.setTarget(le); // fight back
+            }
+        }
+    }
+
+    @EventHandler
+    public void onDeath(EntityDeathEvent e) {
+        Pair p = byBody.get(e.getEntity().getUniqueId());
+        if (p == null) return;
+        e.getDrops().clear();
+        e.setDroppedExp(0);
+        if (p.dropGear && cfg().getBoolean("drop-gear", true)) {
+            EntityEquipment eq = p.body.getEquipment();
+            for (ItemStack it : new ItemStack[]{eq.getHelmet(), eq.getChestplate(), eq.getLeggings(), eq.getBoots(), eq.getItemInMainHand()})
+                if (it != null && !it.getType().isAir()) e.getDrops().add(it.clone());
+        }
+        remove(p);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onInteract(PlayerInteractEntityEvent e) {
+        UUID id = e.getRightClicked().getUniqueId();
+        if (byBrain.containsKey(id) || byBody.containsKey(id)) e.setCancelled(true);
+    }
+
+    // ---------------------------------------------------------------- command
+
+    @Override
+    public boolean onCommand(CommandSender s, Command cmd, String label, String[] a) {
+        if (a.length > 0 && a[0].equalsIgnoreCase("clear")) {
+            s.sendMessage("§5Removed " + dismiss(null) + " fake player(s).");
+            return true;
+        }
+        Map<String, Integer> sizes = sizes();
+        if (a.length > 0 && a[0].equalsIgnoreCase("all")) {
+            Player target = a.length > 1 ? Bukkit.getPlayerExact(a[1]) : (s instanceof Player p ? p : null);
+            if (target == null) { s.sendMessage("§cPlayer not found."); return true; }
+            for (String size : sizes.keySet()) target.getInventory().addItem(rod(size));
+            s.sendMessage("§5Gave every Null Rod size to " + target.getName() + ".");
+            return true;
+        }
+        String size = a.length > 0 && sizes.containsKey(a[0].toLowerCase()) ? a[0].toLowerCase() : null;
+        int pi = size != null ? 1 : 0;
+        if (size == null) size = sizes.keySet().iterator().next();
+        Player target = a.length > pi ? Bukkit.getPlayerExact(a[pi]) : (s instanceof Player p ? p : null);
+        if (target == null) {
+            s.sendMessage("§cUsage: /nullrod [" + String.join("|", sizes.keySet()) + "|all] [player]  or  /nullrod clear");
+            return true;
+        }
+        target.getInventory().addItem(rod(size));
+        s.sendMessage("§5Gave an Orbital Null Rod (" + size + ", " + sizes.get(size) + " Nulls) to " + target.getName() + ".");
+        return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender s, Command cmd, String label, String[] a) {
+        List<String> out = new ArrayList<>();
+        if (a.length == 1) { out.addAll(sizes().keySet()); out.add("all"); out.add("clear"); }
+        if (a.length <= 2) for (Player p : Bukkit.getOnlinePlayers()) out.add(p.getName());
+        String last = a.length == 0 ? "" : a[a.length - 1].toLowerCase();
+        out.removeIf(x -> !x.toLowerCase().startsWith(last));
+        return out;
+    }
+}

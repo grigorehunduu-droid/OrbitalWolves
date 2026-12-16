@@ -1,0 +1,82 @@
+﻿# Buffs for wolves spawned by the OrbitalPlus wolf strike.
+# Levels: 1 = level I, 2 = level II ... 0 = off.  After editing: restart the server.
+armor: true
+invisibility: true
+strength-level: 2
+speed-level: 2
+# Orbital railgun arrows ignore Totems of Undying (true = totems don't save you).
+railguns-bypass-totems: true
+# Keeps one ender pearl per online player floating in the bubble column at this spot.
+# Only refills while the bubble column is there (so a fired trap is not refilled).
+pearl-trap:
+  enabled: true
+  world: world
+  x: 0.5
+  y: 64.0
+  z: 0.5
+  exclude:
+    - YourName
+# Orbital Null Rod: summons fake players in max netherite that fight like dogs.
+null-rod:
+  # Rod sizes: name -> how many Nulls one right-click rains down. Give with /nullrod <size>.
+  sizes:
+    small: 3
+    medium: 6
+    large: 12
+    mega: 24
+  max-alive: 0          # most Nulls one person can have at once (0 = no limit)
+  cooldown-seconds: 5
+  target-range: 300     # how far you can aim
+  pearl-height: 40      # pearls fall from this many blocks above the target
+  warning-ticks: 20     # beam before the pearls drop (20 = 1 second)
+  drop-gear: true       # Nulls drop their full enchanted netherite armor + sword when killed
+  attack-nearby-on-landing: true   # Nulls jump the closest other player within 12 blocks of where they land
+  damage: 17.0          # one hit = netherite sword + Sharpness V + Strength II
+  health: 20.0
+  strength-level: 2
+  speed-level: 2
+  # (secret weapons settings are at the bottom of this file)
+  # Skin = any texture from the game, e.g. block/black_concrete (fully black). Empty '' = normal skins.
+  skin-texture: block/black_concrete
+
+# Secret weapons (/sw give <weapon|all>). Owner only.
+weapons:
+  cooldowns:            # seconds between uses
+    blackhole: 20
+    freeze: 8
+    mirror: 15
+    storm: 15
+    trapdoor: 15
+    chicken: 10
+    magnet: 3
+    homing: 5
+    batbomb: 20
+    swap: 3
+  blackhole:
+    seconds: 10
+    radius: 16
+    pull: 0.35
+    explosion-power: 6
+  freeze:
+    seconds: 5
+  mirror:
+    seconds: 60
+    damage: 12
+  storm:
+    seconds: 10
+    radius: 6
+    ticks-between-strikes: 8
+  trapdoor:
+    close-after-seconds: 8
+  chicken:
+    seconds: 30
+  yeet:
+    speed: 4.0
+    boost-ticks: 10
+  magnet:
+    radius: 50
+  homing:
+    arrows: 20
+    damage: 3.0
+  batbomb:
+    bats: 50
