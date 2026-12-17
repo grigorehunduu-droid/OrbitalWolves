@@ -24,6 +24,14 @@ owners:
 owner-only-commands: [nullrod, scommander, wraith, nassassin, royalguard, realmguard, worker, commandervoice, sweapon, chunkload, filldispensers, ptrap]
 # Orbital Null Rod: summons fake players in max netherite that fight like dogs.
 null-rod:
+  # /nullrod invasion: dark sky, nether portals rise in a ring around you, a Null legion marches out, the portals crumble.
+  invasion:
+    portals: 6
+    nulls: 100              # in total (one mace Commander per portal comes on top)
+    radius: 15              # how far from you the portals stand
+    dark-sky: true          # storm + thunder while it happens, then the old weather comes back
+    dark-seconds-after: 20
+    cooldown-seconds: 60
   # Wraith Rod (/wraith give): a pack of invisible Wraiths in max netherite with lapis rib trims.
   # Roles: mace divers, spear lancers, riptide/trident throwers, brawlers. /wraith kill <player> = all of them hunt.
   wraith:

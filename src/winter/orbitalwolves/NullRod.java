@@ -109,6 +109,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     Tactics tactics;
     Voice voice; // the talking Commander (null without Simple Voice Chat)
     Workers workers;
+    Invasion invasion;
     private final NamespacedKey totemKey;
     private int ticks;
     private final Map<UUID, Pair> byBrain = new HashMap<>();
@@ -1450,6 +1451,11 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             s.sendMessage("§5Removed " + dismiss(null) + " fake player(s).");
             return true;
         }
+        if (a.length > 0 && a[0].equalsIgnoreCase("invasion")) {
+            if (!(s instanceof Player p)) { s.sendMessage("§cPlayers only."); return true; }
+            if (invasion != null) invasion.start(p);
+            return true;
+        }
         if (a.length > 0 && a[0].equalsIgnoreCase("totem")) {
             Player target = a.length > 1 ? Bukkit.getPlayerExact(a[1]) : (s instanceof Player p ? p : null);
             if (target == null) { s.sendMessage("§cPlayer not found."); return true; }
@@ -1488,7 +1494,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     @Override
     public List<String> onTabComplete(CommandSender s, Command cmd, String label, String[] a) {
         List<String> out = new ArrayList<>();
-        if (a.length == 1) { out.addAll(sizes().keySet()); out.add("all"); out.add("clear"); out.add("supreme"); out.add("totem"); out.addAll(SquadAI.ORDERS); }
+        if (a.length == 1) { out.addAll(sizes().keySet()); out.add("all"); out.add("clear"); out.add("supreme"); out.add("totem"); out.add("invasion"); out.addAll(SquadAI.ORDERS); }
         if (a.length <= 2) for (Player p : Bukkit.getOnlinePlayers()) out.add(p.getName());
         String last = a.length == 0 ? "" : a[a.length - 1].toLowerCase();
         out.removeIf(x -> !x.toLowerCase().startsWith(last));

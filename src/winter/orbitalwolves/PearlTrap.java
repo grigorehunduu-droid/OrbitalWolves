@@ -50,7 +50,7 @@ final class PearlTrap implements Listener, CommandExecutor, TabCompleter {
         for (String n : c.getStringList("pearl-trap.exclude")) exclude.add(n.toLowerCase());
         World w = Bukkit.getWorld(c.getString("pearl-trap.world", "world"));
         spot = w == null ? null : new Location(w,
-                c.getDouble("pearl-trap.x", 990.5), c.getDouble("pearl-trap.y", -61.0), c.getDouble("pearl-trap.z", -1448.5));
+                c.getDouble("pearl-trap.x", 0.5), c.getDouble("pearl-trap.y", 64.0), c.getDouble("pearl-trap.z", 0.5));
         // Keep the trap's chunk loaded so the pearls and the redstone always work.
         if (spot != null) w.addPluginChunkTicket(spot.getBlockX() >> 4, spot.getBlockZ() >> 4, plugin);
         if (afterLoad != null) afterLoad.run();

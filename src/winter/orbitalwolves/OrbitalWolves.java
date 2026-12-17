@@ -34,6 +34,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         var cmd = getCommand("ptrap");
         if (cmd != null) { cmd.setExecutor(trap); cmd.setTabCompleter(trap); }
         nullRod = new NullRod(this);
+        nullRod.invasion = new Invasion(this, nullRod);
         getServer().getPluginManager().registerEvents(nullRod, this);
         var nr = getCommand("nullrod");
         if (nr != null) { nr.setExecutor(nullRod); nr.setTabCompleter(nullRod); }
@@ -239,6 +240,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         if (weapons != null) weapons.cleanup();
         if (workers != null) workers.cleanup();
         if (map != null) try { map.getClass().getDeclaredMethod("shutdown").invoke(map); } catch (Throwable ignored) { }
+        if (nullRod != null && nullRod.invasion != null) nullRod.invasion.shutdown();
         if (nullRod != null) { if (nullRod.guards != null) nullRod.guards.shutdown(); nullRod.legs.cleanupWater(); if (nullRod.tactics != null) nullRod.tactics.clearWebs(true); if (nullRod.voice != null) nullRod.voice.shutdown(); nullRod.supremeAI.cleanup(); nullRod.dismiss(null); }
     }
 
