@@ -153,7 +153,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
      */
     private void lockToOwner() {
         java.util.List<String> cmds = getConfig().getStringList("owner-only-commands");
-        if (cmds.isEmpty()) cmds = java.util.List.of("nullrod", "scommander", "wraith", "nassassin", "royalguard", "realmguard", "worker", "commandervoice");
+        if (cmds.isEmpty()) cmds = java.util.List.of("nullrod", "scommander", "wraith", "nassassin", "royalguard", "realmguard", "worker", "commandervoice", "sweapon", "chunkload", "filldispensers", "ptrap");
         for (String name : cmds) {
             org.bukkit.command.PluginCommand pc = getCommand(name);
             if (pc == null) continue;

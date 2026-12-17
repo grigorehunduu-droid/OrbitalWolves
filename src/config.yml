@@ -21,7 +21,7 @@ pearl-trap:
 owner-lock: true
 owners:
 - 00000000-0000-0000-0000-000000000000
-owner-only-commands: [nullrod, scommander, wraith, nassassin, royalguard, realmguard, worker, commandervoice]
+owner-only-commands: [nullrod, scommander, wraith, nassassin, royalguard, realmguard, worker, commandervoice, sweapon, chunkload, filldispensers, ptrap]
 # Orbital Null Rod: summons fake players in max netherite that fight like dogs.
 null-rod:
   # Wraith Rod (/wraith give): a pack of invisible Wraiths in max netherite with lapis rib trims.
