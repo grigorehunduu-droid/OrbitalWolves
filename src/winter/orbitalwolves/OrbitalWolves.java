@@ -41,6 +41,8 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         getServer().getPluginManager().registerEvents(weapons, this);
         var sw = getCommand("sweapon");
         if (sw != null) { sw.setExecutor(weapons); sw.setTabCompleter(weapons); }
+        var fd = getCommand("filldispensers");
+        if (fd != null) fd.setExecutor(new DispenserFill(this));
     }
 
     private NullRod nullRod;

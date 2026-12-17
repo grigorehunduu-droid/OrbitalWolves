@@ -18,6 +18,10 @@ commands:
     usage: /sweapon give <weapon|all> [player]
     aliases: [sw]
     permission: orbitalwolves.weapons
+  filldispensers:
+    description: Put a water bucket in every dispenser in every world (status, stop)
+    usage: /filldispensers [status|stop]
+    permission: orbitalwolves.weapons
 permissions:
   orbitalwolves.weapons:
     default: op

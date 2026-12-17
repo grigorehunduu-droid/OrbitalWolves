@@ -13,6 +13,7 @@ Add-on for [OrbitalPlus](https://github.com/grigorehunduu-droid/OrbitalPlus).
 - **Secret weapons** (`/sw give <weapon|all> [player]`, alias of `/sweapon`):
   Black Hole Rod, Freeze Ray, Mirror Rod, Storm Rod, Trapdoor Rod, Chicken Curse, Ghost Cloak, Yeet Stick,
   Item Magnet, Homing Swarm, Null Swarm Bomb, Swap Rod.
+- **Fill dispensers** (`/filldispensers [status|stop]`): puts a water bucket in every dispenser in every world (skips ones that already have one).
 
 Permissions (op by default): `orbitalwolves.nullrod`, `orbitalwolves.trap`, `orbitalwolves.weapons`.
 Everything is tunable in `config.yml`. Requires **OrbitalPlus**.
