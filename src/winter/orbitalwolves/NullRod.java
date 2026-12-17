@@ -114,11 +114,29 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
     // ---------------------------------------------------------------- the king's Royal Guard Rod
 
-    ItemStack royalRod() {
-        int n = rg().getInt("count", 4);
+    /** Royal rod sizes from config: name -> how many guards one use calls. */
+    Map<String, Integer> royalSizes() {
+        Map<String, Integer> out = new LinkedHashMap<>();
+        ConfigurationSection s = rg().getConfigurationSection("sizes");
+        if (s != null) for (String k : s.getKeys(false)) out.put(k.toLowerCase(), Math.max(1, s.getInt(k)));
+        if (out.isEmpty()) { out.put("small", 2); out.put("medium", 4); out.put("large", 8); out.put("mega", 12); }
+        return out;
+    }
+
+    ItemStack royalRod() { return royalRod(rg().getString("king-size", "medium")); }
+
+    ItemStack royalRod(String size) {
+        Map<String, Integer> sizes = royalSizes();
+        if (!sizes.containsKey(size)) size = sizes.keySet().iterator().next();
+        int n = sizes.get(size);
+        String nice = size.substring(0, 1).toUpperCase() + size.substring(1);
         ItemStack it = new ItemStack(Material.FISHING_ROD);
         ItemMeta m = it.getItemMeta();
-        m.displayName(Component.text("Royal Guard Rod", NamedTextColor.GOLD, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+        m.displayName(Component.text("Royal Guard Rod", NamedTextColor.GOLD, TextDecoration.BOLD)
+                .append(Component.text(" - ", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false))
+                .append(Component.text(nice, NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false))
+                .decoration(TextDecoration.ITALIC, false));
+        m.getPersistentDataContainer().set(sizeKey, PersistentDataType.STRING, size);
         m.lore(List.of(
                 Component.text("Right-click: call " + n + " Royal Guards", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
                 Component.text("+1 Captain with a mace.", NamedTextColor.GOLD).decoration(TextDecoration.ITALIC, false),
@@ -237,7 +255,8 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         int cap = royal ? rg().getInt("max-alive", 10) : cfg().getInt("max-alive", 0);
         int room = cap <= 0 ? Integer.MAX_VALUE : Math.max(0, cap - alive);
         int want;
-        if (royal) want = rg().getInt("count", 4);
+        if (royal) want = royalSizes().getOrDefault(held.getItemMeta().getPersistentDataContainer()
+                .getOrDefault(sizeKey, PersistentDataType.STRING, "medium"), rg().getInt("count", 4));
         else want = sizes().getOrDefault(held.getItemMeta().getPersistentDataContainer()
                 .getOrDefault(sizeKey, PersistentDataType.STRING, "small"), 3);
         boolean withCommander = royal ? rg().getBoolean("captain.enabled", true) : cfg().getBoolean("commander.enabled", true);
@@ -329,9 +348,10 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         }
         String tex = royal ? "" : cfg().getString("skin-texture", "block/black_concrete");
         var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
+        if (royal) addRoyalSkin(profile);
         if (tex != null && !tex.isBlank())
             profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
-        ItemStack mace = gear(Material.MACE, Enchantment.DENSITY, 5, Enchantment.BREACH, 4, Enchantment.WIND_BURST, 3,
+        ItemStack mace =gear(Material.MACE, Enchantment.DENSITY, 5, Enchantment.BREACH, 4, Enchantment.WIND_BURST, 3,
                 Enchantment.FIRE_ASPECT, 2, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1);
         Pair p = spawn(owner, l, profile.build(), name, royal ? royalGear() : null);
         p.commander = true;
@@ -455,6 +475,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         // Royal Guards keep a normal player skin (picked from the default skins by their random UUID).
         String tex = royal ? rg().getString("skin-texture", "") : cfg().getString("skin-texture", "block/black_concrete");
         var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
+        if (royal) addRoyalSkin(profile);
         if (tex != null && !tex.isBlank())
             profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
         Pair p = spawn(owner, l, profile.build(), name, royal ? royalGear() : null);
@@ -463,6 +484,14 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             p.damage = rg().getDouble("damage", 16.0);
         }
         return p;
+    }
+
+    /** Knight skin (a real signed Mojang skin) from config royal-guard.skin.value/signature. */
+    private void addRoyalSkin(ResolvableProfile.Builder profile) {
+        String v = rg().getString("skin.value", ""), s = rg().getString("skin.signature", "");
+        if (v == null || v.isBlank()) return;
+        profile.addProperties(List.of(new com.destroystokyo.paper.profile.ProfileProperty("textures", v,
+                s == null || s.isBlank() ? null : s)));
     }
 
     /** Royal Guards: full max-enchanted diamond (helmet, chest, legs, boots, sword). */

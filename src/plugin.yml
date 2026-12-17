@@ -29,7 +29,7 @@ commands:
     permission: orbitalwolves.weapons
   royalguard:
     description: Give the king's Royal Guard Rod
-    usage: /royalguard give [player] | kings
+    usage: /royalguard give [small|medium|large|mega|all] [player] | kings
     permission: orbitalwolves.weapons
 permissions:
   orbitalwolves.royalguard.receive:

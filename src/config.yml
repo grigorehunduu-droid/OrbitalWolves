@@ -92,15 +92,24 @@ weapons:
     bats: 50
 
 # Royal Guard Rod: the king's version of the Null Rod. Kings (orbitalwolves.royalguard.receive) get it once, automatically.
-# Guards look like normal players (normal skins, real-looking names, "Royal Guard" under the name),
+# Guards look like knights (knight skin, real-looking names, "Royal Guard" under the name),
 # wear full max diamond, and protect the king like tamed wolves. They never attack on sight.
 royal-guard:
-  count: 4                # guards per use
+  # Rod sizes: name -> guards per use. Give with /royalguard give <size> [player].
+  sizes:
+    small: 2
+    medium: 4
+    large: 8
+    mega: 12
+  king-size: medium        # the size kings get automatically
+  # Knight skin (signed Mojang skin, from SkinsRestorer's built-in 'Knight').
+  skin:
+    value: 'eyJ0aW1lc3RhbXAiOjE1ODU1MzYzMDYwMTMsInByb2ZpbGVJZCI6ImUzYjQ0NWM4NDdmNTQ4ZmI4YzhmYTNmMWY3ZWZiYThlIiwicHJvZmlsZU5hbWUiOiJNaW5pRGlnZ2VyVGVzdCIsInNpZ25hdHVyZVJlcXVpcmVkIjp0cnVlLCJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGFhZWU2OGQzYjQ5OGViNzUzZjc1MzQ1ODEyNDk1OGYxN2E4OTc3MDNhMjNkODdlYmEzZDM0NzFhNTg1NDU0NCJ9fX0='
+    signature: 'qvcKSkct7ZX/4VNcG9qyyi9tu6/5pK0Kh2uHib+LzdlmpGGfZ1vx1K8llUwa94vCgJmYc13hApyZEbmJj6Vg3VevroHNQtBXybGBMs2V8XSwf+leTwPU6HPEaQfMerG1/5KKtJkBhWCfL3/rqOxJwKY0KscRkxPCPZJc4nVo/Hj1SlIcXSXyeqgY7n98mY0pUO3EeRSEUvJQgmlc00KaJ6RX6iPwuivbL1lGPfy2bBqpdwOnTX3tnO0BJX5TWYatlroCPtufzqYIkFp9KbGJMdrAZPn8Evp+6UrjCX+sKxH8wsmvls2AiBUkrA/30XyVT2Vs4hynwwoCIVIVcJiQeAwVJnpVoPyGP3Lj25aztwvZQGX6dekNB02rW500A7acLoBJ9te3qJUdsZMFi6V4KYgtzHhknixB7FgrbZyFlpgcg/ckjaVmhrDKLNd2u7BRgz6//jRh5XFicadAAsitpmJP1gzQ54LcSWHtrISvD+L0CHyh/9juDjpApu2F/E/FSaYBDdTmx2dEWMN/IE/xuTDPgdBUG1G/nR52llxxFqB8EukK/ypQAWfNfMqnOlggVW8H4kpSDdBMFC36hXaAFsuhfmbQw1Bx+G+DYT9tW9xeESQCIBS1/FevBLYMSqd0WLEd8t+ZNmJ8ULzdNYZQYD6KfnTn8sdMbC/AlhYG5zI='
   damage: 16.0           # one hit = diamond sword + Sharpness V + Strength II
-  max-alive: 10           # most guards (captain included) one king can have at once
+  max-alive: 26           # most guards (captains included) one king can have at once
   cooldown-seconds: 30
   drop-gear: false        # false = guards drop nothing, so nobody can farm free netherite from them
-  skin-texture: ''        # empty = normal player skins
   captain:
     enabled: true         # +1 Captain with a max mace each time
     damage: 24.0

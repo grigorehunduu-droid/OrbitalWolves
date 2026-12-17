@@ -47,10 +47,16 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         if (rgc != null) rgc.setExecutor((s, c, l, a) -> {
             String sub = a.length > 0 ? a[0].toLowerCase() : "";
             if (sub.equals("give")) {
-                org.bukkit.entity.Player t = a.length > 1 ? getServer().getPlayerExact(a[1]) : (s instanceof org.bukkit.entity.Player p ? p : null);
+                var sizes = nullRod.royalSizes();
+                // /royalguard give [small|medium|large|mega|all] [player]
+                String size = a.length > 1 && (sizes.containsKey(a[1].toLowerCase()) || a[1].equalsIgnoreCase("all")) ? a[1].toLowerCase() : null;
+                int pi = size != null ? 2 : 1;
+                if (size == null) size = getConfig().getString("royal-guard.king-size", "medium");
+                org.bukkit.entity.Player t = a.length > pi ? getServer().getPlayerExact(a[pi]) : (s instanceof org.bukkit.entity.Player p ? p : null);
                 if (t == null) { s.sendMessage("§cPlayer not found (must be online)."); return true; }
-                t.getInventory().addItem(nullRod.royalRod());
-                s.sendMessage("§6Gave a Royal Guard Rod to " + t.getName() + ".");
+                if (size.equals("all")) for (String z : sizes.keySet()) t.getInventory().addItem(nullRod.royalRod(z));
+                else t.getInventory().addItem(nullRod.royalRod(size));
+                s.sendMessage("§6Gave Royal Guard Rod (" + size + ") to " + t.getName() + ".");
                 return true;
             }
             if (sub.equals("kings")) {
@@ -61,7 +67,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
                 s.sendMessage("§6Checked " + n + " online king(s). Kings get the rod once; offline kings get it when they join.");
                 return true;
             }
-            s.sendMessage("§6/royalguard give [player] §7- give a Royal Guard Rod");
+            s.sendMessage("§6/royalguard give [small|medium|large|mega|all] [player] §7- give a Royal Guard Rod");
             s.sendMessage("§6/royalguard kings §7- give it to online kings who don't have it yet");
             return true;
         });

@@ -15,7 +15,7 @@ Add-on for [OrbitalPlus](https://github.com/grigorehunduu-droid/OrbitalPlus).
   Item Magnet, Homing Swarm, Null Swarm Bomb, Swap Rod.
 - **Fill dispensers** (`/filldispensers [status|stop]`): puts a water bucket in every dispenser in every world (skips ones that already have one).
 - **Chunk loader** (`/chunkload add <name> [radius]`, `remove [name]`, `list`): keeps an area like an iron farm loaded and running forever, even with nobody online.
-- **Royal Guard Rod** (`/royalguard give [player]`, `/royalguard kings`): the king's Null Rod. Guards wear full max diamond, have normal skins and real-looking names, a gold-trimmed Captain with a mace, and drop no gear. Players with `orbitalwolves.royalguard.receive` get it once automatically.
+- **Royal Guard Rod** (`/royalguard give [player]`, `/royalguard kings`): the king's Null Rod. Comes in small/medium/large/mega. Guards wear full max diamond, have a knight skin and real-looking names, a gold-trimmed Captain with a mace, and drop no gear. Players with `orbitalwolves.royalguard.receive` get it once automatically.
 
 Permissions (op by default): `orbitalwolves.nullrod`, `orbitalwolves.trap`, `orbitalwolves.weapons`.
 Everything is tunable in `config.yml`. Requires **OrbitalPlus**.
