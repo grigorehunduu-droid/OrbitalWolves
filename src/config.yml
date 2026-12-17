@@ -60,6 +60,31 @@ null-rod:
       height: 30
       flight-speed: 1.4
       give-up-minutes: 10
+  # Null Assassins (/nassassin give, Assassin Rod): a pack of 35 sword fighters. No mace, no elytra.
+  assassin:
+    pack-size: 35
+    cooldown-seconds: 60
+    health: 20.0
+    totems: 3                 # extra lives each (shown in the off hand)
+    melee-damage: 9.0         # netherite sword hit; crits do 1.5x
+    hit-cooldown-ticks: 12
+    max-close: 8              # how many fight up close at once; the rest wait in a ring and swap in
+    outer-ring: 5.5
+    cobwebs: true             # place cobwebs on the target's feet (removed after web-seconds)
+    web-seconds: 5
+    web-cooldown-ticks: 100
+    pearl-distance: 24
+    pearl-cooldown-seconds: 10
+    gapple-below: 0.4
+    gapple-cooldown-seconds: 30
+    trim-material: redstone   # red
+    trim-pattern: flow
+    # /nassassin kill <player>: all of them appear this far away on the ground and run in
+    assassin:
+      distance: 100
+      run-speed: 0.9          # blocks per tick (18 blocks a second)
+      engage-distance: 10
+      give-up-minutes: 10
   # Supreme Null Commander (/nullrod supreme): one boss with an elytra-mace PvP AI. Never attacks on sight.
   supreme:
     # /scommander kill <player>: appears this far away, flies in with an elytra and hunts them
@@ -93,6 +118,24 @@ null-rod:
     gapple-cooldown-seconds: 25
     trim-material: netherite
     trim-pattern: silence
+    # The Supreme uses the secret weapons and orbital strikes in fights
+    weapons:
+      enabled: true
+      chance: 0.6               # chance to use one when his weapon is ready
+      cooldown-seconds: 10      # between secret weapons
+      max-range: 60
+      owner-safe-distance: 20   # Black Hole / Lightning Storm only if you are this far from the target
+      secret: []                # empty = all. Or a list, e.g. [freeze, chicken, trapdoor]
+      orbitals-only-on-contracts: true   # true = orbital strikes only during /scommander kill
+      orbital-chance: 0.35
+      orbital-cooldown-seconds: 30
+      orbital-owner-safe-distance: 50
+      orbitals: []              # empty = all (stab, wither_stab, anvil, dripstone, warden_nuke, creeper_nuke, nuke, ...)
+      immune-seconds: 20        # can't be hurt by explosions/lightning/falling blocks after using one
+      homing-arrows: 12
+      homing-damage: 3.0
+      ghost-seconds: 6
+      tell-owner: true          # action bar: "Supreme Commander used: ..."
   # Rod sizes: name -> how many Nulls one right-click rains down. Give with /nullrod <size>.
   sizes:
     small: 3

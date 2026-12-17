@@ -38,6 +38,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         var nr = getCommand("nullrod");
         if (nr != null) { nr.setExecutor(nullRod); nr.setTabCompleter(nullRod); }
         weapons = new SecretWeapons(this, nullRod);
+        nullRod.supremeAI.weapons = weapons;
         getServer().getPluginManager().registerEvents(weapons, this);
         var sw = getCommand("sweapon");
         if (sw != null) { sw.setExecutor(weapons); sw.setTabCompleter(weapons); }
@@ -98,12 +99,12 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
                 }
                 if (owner == null) { s.sendMessage("§cPlayers only (console: /scommander kill <victim> <owner>)."); return true; }
                 if (sub.equals("stop") || sub.equals("cancel")) {
-                    int n = nullRod.supremeAI.cancel(owner.getUniqueId(), false);
+                    int n = nullRod.supremeAI.cancel(owner.getUniqueId(), 0);
                     s.sendMessage(n > 0 ? "§4Contract cancelled. The assassin left." : "§7No contract running.");
                     return true;
                 }
                 if (sub.equals("status") || sub.equals("list")) {
-                    var list = nullRod.supremeAI.contracts(owner.getUniqueId(), false);
+                    var list = nullRod.supremeAI.contracts(owner.getUniqueId(), 0);
                     if (list.isEmpty()) s.sendMessage("§7No contract running.");
                     else { s.sendMessage("§4Contracts:"); list.forEach(x -> s.sendMessage("§7 - §f" + x)); }
                     return true;
@@ -120,46 +121,54 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
                 return java.util.List.of();
             });
         }
-        var wc = getCommand("wraith");
+        packCommand("wraith", 1, "§3", "Wraiths", "Wraith Rod",
+                "all 12 appear 100 blocks away, fly in with elytras and hunt them");
+        packCommand("nassassin", 2, "§c", "Null Assassins", "Null Assassin Rod",
+                "all 35 appear 100 blocks away, run in on foot and hunt them with swords and cobwebs");
+    }
+
+    /** /wraith and /nassassin: give | kill <player> | status | stop. kind 1 = Wraiths, 2 = Null Assassins. */
+    private void packCommand(String name, int kind, String col, String plural, String rodName, String killText) {
+        var wc = getCommand(name);
         if (wc != null) {
             wc.setExecutor((s, c, l, a) -> {
                 String sub = a.length > 0 ? a[0].toLowerCase() : "";
                 if (sub.equals("give")) {
                     org.bukkit.entity.Player t = a.length > 1 ? getServer().getPlayerExact(a[1]) : (s instanceof org.bukkit.entity.Player p ? p : null);
                     if (t == null) { s.sendMessage("§cPlayer not found (must be online)."); return true; }
-                    t.getInventory().addItem(nullRod.wraithRod());
-                    s.sendMessage("§3Gave the Wraith Rod to " + t.getName() + ".");
+                    t.getInventory().addItem(kind == 1 ? nullRod.wraithRod() : nullRod.assassinRod());
+                    s.sendMessage(col + "Gave the " + rodName + " to " + t.getName() + ".");
                     return true;
                 }
                 org.bukkit.entity.Player owner = s instanceof org.bukkit.entity.Player p ? p
                         : (sub.equals("kill") && a.length > 2 ? getServer().getPlayerExact(a[2]) : null);
                 if (sub.equals("kill")) {
-                    if (a.length < 2) { s.sendMessage("§cUse: /wraith kill <player>"); return true; }
-                    if (owner == null) { s.sendMessage("§cFrom the console: /wraith kill <victim> <owner> (owner must be online)"); return true; }
+                    if (a.length < 2) { s.sendMessage("§cUse: /" + name + " kill <player>"); return true; }
+                    if (owner == null) { s.sendMessage("§cFrom the console: /" + name + " kill <victim> <owner> (owner must be online)"); return true; }
                     org.bukkit.entity.Player v = getServer().getPlayerExact(a[1]);
                     if (v == null) { s.sendMessage("§c" + a[1] + " is not online."); return true; }
-                    if (v.equals(owner)) { s.sendMessage("§cThe Wraiths will not hunt their own master."); return true; }
+                    if (v.equals(owner)) { s.sendMessage("§cThe " + plural + " will not hunt their own master."); return true; }
                     if (v.getGameMode() == org.bukkit.GameMode.CREATIVE || v.getGameMode() == org.bukkit.GameMode.SPECTATOR) {
                         s.sendMessage("§c" + v.getName() + " is in creative/spectator - can't be hurt."); return true;
                     }
-                    s.sendMessage(nullRod.supremeAI.wraithContract(owner, v));
+                    s.sendMessage(nullRod.supremeAI.packContract(owner, v, kind));
                     return true;
                 }
-                if (owner == null) { s.sendMessage("§cPlayers only (console: /wraith give <player> or /wraith kill <victim> <owner>)."); return true; }
+                if (owner == null) { s.sendMessage("§cPlayers only (console: /" + name + " give <player> or /" + name + " kill <victim> <owner>)."); return true; }
                 if (sub.equals("stop") || sub.equals("cancel")) {
-                    int n = nullRod.supremeAI.cancel(owner.getUniqueId(), true);
-                    s.sendMessage(n > 0 ? "§3The Wraiths fade away (" + n + ")." : "§7No Wraiths out.");
+                    int n = nullRod.supremeAI.cancel(owner.getUniqueId(), kind);
+                    s.sendMessage(n > 0 ? col + "The " + plural + " vanish (" + n + ")." : "§7No " + plural + " out.");
                     return true;
                 }
                 if (sub.equals("status") || sub.equals("list")) {
-                    var list = nullRod.supremeAI.contracts(owner.getUniqueId(), true);
-                    if (list.isEmpty()) s.sendMessage("§7No Wraiths out.");
-                    else list.forEach(x -> s.sendMessage("§3" + x));
+                    var list = nullRod.supremeAI.contracts(owner.getUniqueId(), kind);
+                    if (list.isEmpty()) s.sendMessage("§7No " + plural + " out.");
+                    else list.forEach(x -> s.sendMessage(col + x));
                     return true;
                 }
-                s.sendMessage("§3/wraith give [player] §7- the Wraith Rod (right-click: a pack of 12)");
-                s.sendMessage("§3/wraith kill <player> §7- all 12 appear 100 blocks away, fly in with elytras and hunt them. Loot comes back in shulker boxes.");
-                s.sendMessage("§3/wraith status §7| §3/wraith stop §7- call them off");
+                s.sendMessage(col + "/" + name + " give [player] §7- the " + rodName);
+                s.sendMessage(col + "/" + name + " kill <player> §7- " + killText + ". Loot comes back in shulker boxes.");
+                s.sendMessage(col + "/" + name + " status §7| " + col + "/" + name + " stop §7- call them off");
                 return true;
             });
             wc.setTabCompleter((s, c, l, a) -> {

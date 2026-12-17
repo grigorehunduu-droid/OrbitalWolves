@@ -52,10 +52,16 @@ import org.bukkit.util.Vector;
  */
 final class SupremeAI implements Listener {
 
-    enum Mode { FIGHT, ASCEND, DIVE, INBOUND, LUNGE, RIPTIDE }
+    enum Mode { FIGHT, ASCEND, DIVE, INBOUND, LUNGE, RIPTIDE, RUN }
 
     static final class St {
         Mode mode = Mode.FIGHT;
+        // Null Assassins
+        boolean assn;
+        int webCd = 40, stuck, wtap;
+        // Supreme: secret weapons + orbitals
+        int weaponCd = 200;
+        long immuneUntil;
         // Wraiths
         boolean wraith;
         int idx, spearCd = 40, riptideCd = 60, throwCd = 40, waitHit;
@@ -94,7 +100,20 @@ final class SupremeAI implements Listener {
 
     private ConfigurationSection c() { return cur != null ? cur : sec("null-rod.supreme"); }
 
-    private void use(NullRod.Pair p) { cur = sec(p.wraith ? "null-rod.wraith" : "null-rod.supreme"); }
+    private void use(NullRod.Pair p) { cur = sec(p.wraith ? "null-rod.wraith" : p.assassin ? "null-rod.assassin" : "null-rod.supreme"); }
+
+    /** 0 = Supreme Commander, 1 = Wraith, 2 = Null Assassin. */
+    static int kind(NullRod.Pair p) { return p.wraith ? 1 : p.assassin ? 2 : 0; }
+
+    private static final String[] WHO = {"§4The Supreme Commander", "§3The Wraiths", "§cThe Null Assassins"};
+
+    void addAssassin(NullRod.Pair p, int idx) {
+        St s = new St();
+        s.assn = true;
+        s.idx = idx;
+        s.webCd = 20 + R().nextInt(60);
+        all.put(p, s);
+    }
 
     void add(NullRod.Pair p) { all.put(p, new St()); }
 
@@ -115,6 +134,7 @@ final class SupremeAI implements Listener {
 
     private void tick() {
         ticks++;
+        if (ticks % 10 == 0 && !webs.isEmpty()) clearWebs(false);
         for (Map.Entry<NullRod.Pair, St> en : new ArrayList<>(all.entrySet())) {
             NullRod.Pair p = en.getKey();
             St s = en.getValue();
@@ -123,12 +143,14 @@ final class SupremeAI implements Listener {
             if (s.spearCd > 0) s.spearCd--;
             if (s.riptideCd > 0) s.riptideCd--;
             if (s.throwCd > 0) s.throwCd--;
+            if (s.webCd > 0) s.webCd--;
+            if (s.weaponCd > 0) s.weaponCd--;
             if (s.wraith && ticks % 4 == s.idx % 4 && s.mode == Mode.FIGHT)
                 p.body.getWorld().spawnParticle(Particle.SOUL, p.body.getLocation().add(0, 1, 0), 1, 0.2, 0.4, 0.2, 0.01);
             if (s.contract != null) {
                 Player v = Bukkit.getPlayer(s.contract);
                 if (System.currentTimeMillis() > s.contractEnd) {
-                    tellOwner(p, (s.wraith ? "§3The Wraiths" : "§4The assassin") + " gave up on §f" + s.contractName + "§7 (took too long).");
+                    tellOwner(p, WHO[kind(p)] + " §7gave up on §f" + s.contractName + "§7 (took too long).");
                     endFlight(p, s);
                     all.remove(p);
                     rod.removePair(p);
@@ -152,6 +174,7 @@ final class SupremeAI implements Listener {
                     case INBOUND -> inbound(p, s, target);
                     case LUNGE -> lunge(p, s, target);
                     case RIPTIDE -> riptide(p, s, target);
+                    case RUN -> run(p, s, target);
                 }
             } catch (Throwable ex) {
                 plugin.getLogger().warning("[supreme] AI error: " + ex);
@@ -179,7 +202,9 @@ final class SupremeAI implements Listener {
 
     private void fight(NullRod.Pair p, St s, LivingEntity t) {
         if (s.wraith) { wraithFight(p, s, t); return; }
+        if (s.assn) { assassinFight(p, s, t); return; }
         p.manual = false;
+        if (t != null && s.weaponCd <= 0 && useWeapon(p, s, t)) return;
         if (t == null) return; // no enemy: just follow the owner like a dog
         if (p.brain.getTarget() != t) p.brain.setTarget(t);
         Location me = p.body.getLocation(), tl = t.getLocation();
@@ -698,31 +723,39 @@ final class SupremeAI implements Listener {
                 + a().getInt("distance", 100) + " blocks away...";
     }
 
-    /** The whole Wraith pack takes the contract and flies in together from one side, in formation. */
-    String wraithContract(Player owner, Player victim) {
-        cur = sec("null-rod.wraith");
-        List<NullRod.Pair> pack = rod.wraithsOf(owner.getUniqueId());
+    /**
+     * The whole pack takes the contract. kind 1 = Wraiths (fly in together in a V with elytras),
+     * kind 2 = Null Assassins (run in on foot as a wide wall).
+     */
+    String packContract(Player owner, Player victim, int kind) {
+        cur = sec(kind == 1 ? "null-rod.wraith" : "null-rod.assassin");
+        List<NullRod.Pair> pack = kind == 1 ? rod.wraithsOf(owner.getUniqueId()) : rod.assassinsOf(owner.getUniqueId());
         double ang = R().nextDouble() * Math.PI * 2;
         if (pack.isEmpty()) {
-            int n = c().getInt("pack-size", 12);
-            for (int i = 0; i < n; i++) pack.add(rod.spawnWraith(owner, spot(victim, ang, i), i));
+            int n = c().getInt("pack-size", kind == 1 ? 12 : 35);
+            for (int i = 0; i < n; i++) {
+                cur = sec(kind == 1 ? "null-rod.wraith" : "null-rod.assassin");
+                pack.add(kind == 1 ? rod.spawnWraith(owner, spot(victim, ang, i), i) : rod.spawnAssassin(owner, groundSpot(victim, ang, i), i));
+            }
         }
+        int dist = 0;
         for (NullRod.Pair p : pack) {
             St s = all.get(p);
             if (s == null) continue;
             sign(p, s, victim);
-            approach(p, s, victim, spot(victim, ang, s.idx));
+            dist = a().getInt("distance", 100);
+            approach(p, s, victim, kind == 1 ? spot(victim, ang, s.idx) : groundSpot(victim, ang, s.idx));
         }
-        return "§3The Wraith pack (" + pack.size() + ") accepted the contract on §f" + victim.getName() + "§3. They are coming in from "
-                + a().getInt("distance", 100) + " blocks away...";
+        return WHO[kind] + " §7(" + pack.size() + ") accepted the contract on §f" + victim.getName() + "§7. They are coming in from "
+                + dist + " blocks away...";
     }
 
-    /** Call off contracts. The Supreme leaves; Wraiths fade away. */
-    int cancel(java.util.UUID owner, boolean wraiths) {
+    /** Call off contracts. kind 0: the Supreme leaves (only if on a contract). kind 1/2: the whole pack vanishes. */
+    int cancel(java.util.UUID owner, int kind) {
         int n = 0;
         for (Map.Entry<NullRod.Pair, St> en : new ArrayList<>(all.entrySet())) {
             NullRod.Pair p = en.getKey();
-            if (!p.owner.equals(owner) || p.wraith != wraiths || (!wraiths && en.getValue().contract == null)) continue;
+            if (!p.owner.equals(owner) || kind(p) != kind || (kind == 0 && en.getValue().contract == null)) continue;
             use(p);
             endFlight(p, en.getValue());
             all.remove(p);
@@ -732,21 +765,250 @@ final class SupremeAI implements Listener {
         return n;
     }
 
-    List<String> contracts(java.util.UUID owner, boolean wraiths) {
+    List<String> contracts(java.util.UUID owner, int kind) {
         List<String> out = new ArrayList<>();
         int alive = 0;
+        boolean pack = kind != 0;
         for (Map.Entry<NullRod.Pair, St> en : all.entrySet()) {
             NullRod.Pair p = en.getKey();
-            if (!p.owner.equals(owner) || p.wraith != wraiths) continue;
+            if (!p.owner.equals(owner) || kind(p) != kind) continue;
             alive++;
-            if (en.getValue().contract == null || (wraiths && !out.isEmpty())) continue;
+            if (en.getValue().contract == null || (pack && !out.isEmpty())) continue;
             Player v = Bukkit.getPlayer(en.getValue().contract);
             String where = v == null ? "offline - waiting" : !v.getWorld().equals(p.body.getWorld()) ? "in another world"
                     : (int) v.getLocation().distance(p.body.getLocation()) + " blocks away";
-            out.add("Target " + en.getValue().contractName + " (" + where + (wraiths ? "" : ", " + p.totems + " totems left") + ", " + en.getValue().mode.name().toLowerCase() + ")");
+            out.add("Target " + en.getValue().contractName + " (" + where + (pack ? "" : ", " + p.totems + " totems left") + ", " + en.getValue().mode.name().toLowerCase() + ")");
         }
-        if (wraiths && alive > 0) out.add(0, alive + " Wraith(s) alive");
+        if (pack && alive > 0) out.add(0, alive + (kind == 1 ? " Wraith(s)" : " Null Assassin(s)") + " alive");
         return out;
+    }
+
+    /** Null Assassins start on the ground, `distance` blocks out, spread in a wide arc (a wall of 35 running in). */
+    private Location groundSpot(Player v, double ang, int idx) {
+        double side = idx == 0 ? 0 : ((idx % 2 == 0 ? 1 : -1) * ((idx + 1) / 2) * 0.035);
+        double d = a().getDouble("distance", 100) + (idx % 3) * 2.5;
+        Location l = v.getLocation().clone().add(Math.cos(ang + side) * d, 0, Math.sin(ang + side) * d);
+        World w = l.getWorld();
+        w.getChunkAt(l.getBlockX() >> 4, l.getBlockZ() >> 4);
+        l = ground(l, v.getLocation().getY());
+        face(l, v.getLocation().toVector().subtract(l.toVector()));
+        return l;
+    }
+
+    /** Standing spot at this x/z: the surface (or, in the Nether, the closest open floor to refY). */
+    private static Location ground(Location l, double refY) {
+        World w = l.getWorld();
+        if (w.getEnvironment() != World.Environment.NETHER) {
+            l.setY(w.getHighestBlockYAt(l, org.bukkit.HeightMap.MOTION_BLOCKING_NO_LEAVES) + 1);
+            return l;
+        }
+        for (int dy = 0; dy < 32; dy++)
+            for (int sgn : new int[]{-1, 1}) {
+                Location x = l.clone();
+                x.setY(Math.floor(refY) + dy * sgn);
+                if (free(x) && !x.clone().add(0, -1, 0).getBlock().isPassable()) return x;
+            }
+        l.setY(refY);
+        return l;
+    }
+
+    /** Next standing spot when running: step up 1, or down up to 6. Null = a wall is in the way. */
+    private static Location step(Location n, double y) {
+        for (int dy = 1; dy >= -6; dy--) {
+            Location x = n.clone();
+            x.setY(Math.floor(y) + dy);
+            if (free(x) && !x.clone().add(0, -1, 0).getBlock().isPassable()) return x;
+        }
+        Location x = n.clone();
+        x.setY(y - 0.8); // over water / a cliff: drop
+        return free(x) ? x : null;
+    }
+
+    /** Assassin run-in: sprint over the ground straight at the target, jumping walls, pearling when stuck. */
+    private void run(NullRod.Pair p, St s, LivingEntity t) {
+        if (t == null) { endRun(p, s); return; }
+        s.t++;
+        Location me = p.body.getLocation();
+        Vector to = t.getLocation().toVector().subtract(me.toVector()).setY(0);
+        double d = to.length();
+        if (d < a().getDouble("engage-distance", 10) || s.t > 20 * 90) { endRun(p, s); return; }
+        Vector dir = to.multiply(1 / Math.max(d, 0.01));
+        double speed = a().getDouble("run-speed", 0.9);
+        Location g = step(me.clone().add(dir.clone().multiply(speed)), me.getY());
+        if (g == null) {
+            Location up = me.clone().add(0, 1.1, 0);
+            g = free(up) ? up : null;                           // climb
+            if (++s.stuck > 30 && s.pearlCd <= 0) { s.pearlCd = 60; throwPearl(p, t); }
+            if (s.stuck > 80) {                                 // really stuck: blink closer
+                Location near = ground(t.getLocation().clone().add(dir.clone().multiply(-12)), t.getLocation().getY());
+                me.getWorld().spawnParticle(Particle.DUST, me.clone().add(0, 1, 0), 20, 0.3, 0.8, 0.3, 0, new Particle.DustOptions(org.bukkit.Color.RED, 1.4f));
+                g = near;
+                s.stuck = 0;
+            }
+            if (g == null) return;
+        } else s.stuck = 0;
+        face(g, dir);
+        p.body.teleport(g);
+        if (s.t % 3 == s.idx % 3) g.getWorld().spawnParticle(Particle.DUST, g.clone().add(0, 0.2, 0), 2, 0.2, 0.05, 0.2, 0, new Particle.DustOptions(org.bukkit.Color.RED, 1.0f));
+        if (s.t % 10 == 0) g.getWorld().playSound(g, Sound.BLOCK_GRASS_STEP, 0.6f, 1.2f);
+    }
+
+    private void endRun(NullRod.Pair p, St s) {
+        s.mode = Mode.FIGHT;
+        s.stuck = 0;
+        p.manual = false;
+        if (p.brain.isValid() && p.body.isValid()) p.brain.teleport(p.body.getLocation());
+    }
+
+    // ---------------------------------------------------------------- Null Assassin sword AI
+
+    /** Cobwebs the assassins placed: block -> when to clear it. */
+    private final Map<org.bukkit.block.Block, Long> webs = new HashMap<>();
+
+    /**
+     * Sword PvP. Roles by number: 0 = duelist (strafe + crit), 1 = webber (cobwebs the target's feet, then crits
+     * while they are stuck), 2 = flanker (goes for the target's back). Only the closest few fight up close at once;
+     * the rest wait in an outer ring and swap in when one falls back. Hits are timed to the target's
+     * damage-immunity frames, and they step back after each hit (W-tap) to keep full knockback.
+     */
+    private void assassinFight(NullRod.Pair p, St s, LivingEntity t) {
+        cutWebs(p);
+        if (t == null) { p.manual = false; return; }
+        if (p.brain.getTarget() != t) p.brain.setTarget(t);
+        Location me = p.body.getLocation(), tl = t.getLocation();
+        Vector flat = tl.toVector().subtract(me.toVector()).setY(0);
+        double d = flat.length(), dy = tl.getY() - me.getY();
+        Vector dir = d > 0.01 ? flat.clone().multiply(1 / d) : new Vector(1, 0, 0);
+        int role = s.idx % 3;
+
+        if (p.body.getHealth() < maxHp(p) * c().getDouble("gapple-below", 0.4) && s.gappleCd <= 0) {
+            s.gappleCd = c().getInt("gapple-cooldown-seconds", 30) * 20;
+            eat(p);
+            p.manual = false;
+            p.brain.setVelocity(dir.clone().multiply(-0.7).setY(0.3));
+            return;
+        }
+        if (d > c().getDouble("pearl-distance", 24) && s.pearlCd <= 0) {
+            s.pearlCd = c().getInt("pearl-cooldown-seconds", 10) * 20;
+            throwPearl(p, t);
+        }
+
+        boolean front = rank(p, t) < c().getInt("max-close", 8);
+        if (!front) { // wait in the outer ring, walking around the target, ready to swap in
+            p.manual = true;
+            if (d < 16) {
+                double ang = s.idx * (Math.PI * 2 / Math.max(1, c().getInt("pack-size", 35))) + ticks * 0.01;
+                Vector slot = tl.toVector().add(new Vector(Math.cos(ang), 0, Math.sin(ang)).multiply(c().getDouble("outer-ring", 5.5)));
+                Vector want = slot.subtract(me.toVector()).setY(0);
+                if (want.lengthSquared() > 0.09) {
+                    Location g = step(me.clone().add(want.normalize().multiply(0.28)), me.getY());
+                    if (g != null) { face(g, dir); p.body.teleport(g); }
+                } else { Location f = me.clone(); face(f, dir); p.body.teleport(f); }
+            } else { // too far: run in
+                Location g = step(me.clone().add(dir.clone().multiply(0.6)), me.getY());
+                if (g != null) { face(g, dir); p.body.teleport(g); }
+            }
+            return;
+        }
+        p.manual = false;
+
+        // Cobweb the target's feet: they can't run, jump or crit, and every hit lands.
+        if (c().getBoolean("cobwebs", true) && s.webCd <= 0 && d < 4.5 && (role == 1 || R().nextDouble() < 0.1) && !inWeb(t)) {
+            s.webCd = placeWeb(p, t) ? c().getInt("web-cooldown-ticks", 100) : 20;
+        }
+
+        // Position: flankers go for the back, the others take a spot in a tight ring.
+        if (d < 8) {
+            Vector slot;
+            if (role == 2) {
+                Vector look = tl.getDirection().setY(0);
+                if (look.lengthSquared() < 0.01) look = dir.clone();
+                slot = tl.toVector().subtract(look.normalize().multiply(1.8));
+            } else {
+                double ang = s.idx * (Math.PI * 2 / Math.max(1, c().getInt("max-close", 8))) + ticks * 0.03 * (role == 0 ? s.strafeDir : 1);
+                slot = tl.toVector().add(new Vector(Math.cos(ang), 0, Math.sin(ang)).multiply(2.3));
+            }
+            Vector want = slot.subtract(me.toVector()).setY(0);
+            Vector push = new Vector();
+            for (NullRod.Pair o : all.keySet()) {
+                if (o == p || !o.assassin || !o.body.getWorld().equals(me.getWorld())) continue;
+                Vector away = me.toVector().subtract(o.body.getLocation().toVector()).setY(0);
+                double l = away.length();
+                if (l > 0.01 && l < 1.2) push.add(away.multiply((1.2 - l) / l));
+            }
+            if (role == 0 && --s.strafeT <= 0) { s.strafeDir = -s.strafeDir; s.strafeT = 15 + R().nextInt(25); }
+            Vector v = p.brain.getVelocity();
+            if (want.lengthSquared() > 0.04) want.normalize().multiply(0.1);
+            if (s.wtap > 0) { s.wtap--; want = dir.clone().multiply(-0.12); } // W-tap: step back after a hit
+            p.brain.setVelocity(new Vector(v.getX() + want.getX() + push.getX() * 0.08, v.getY(), v.getZ() + want.getZ() + push.getZ() * 0.08));
+        }
+
+        // Crit: jump, then hit on the way down - timed for when the target can take damage.
+        boolean stuck = inWeb(t);
+        if (d < 3.3 && Math.abs(dy) < 2.2 && !s.critPending && s.hitCd <= 0 && hittable(t)) {
+            s.critPending = true;
+            s.critT = 6;
+            if (p.brain.isOnGround()) p.brain.setVelocity(p.brain.getVelocity().setY(0.42));
+        }
+        if (s.critPending && --s.critT <= 0) {
+            if (!hittable(t) && ++s.waitHit < 6) { s.critT = 1; return; }
+            s.critPending = false;
+            s.waitHit = 0;
+            if (p.body.getLocation().distance(tl) < 3.6) {
+                hit(p, t, true);
+                if (stuck) t.setVelocity(new Vector(0, t.getVelocity().getY(), 0)); // stays in the web
+                s.hitCd = c().getInt("hit-cooldown-ticks", 12);
+                s.wtap = 4;
+            }
+        }
+    }
+
+    /** How many packmates on the same target are closer to it than this one. */
+    private int rank(NullRod.Pair p, LivingEntity t) {
+        double mine = p.body.getLocation().distanceSquared(t.getLocation());
+        int n = 0;
+        for (Map.Entry<NullRod.Pair, St> en : all.entrySet()) {
+            NullRod.Pair o = en.getKey();
+            if (o == p || !o.assassin || en.getValue().mode != Mode.FIGHT || !o.body.getWorld().equals(t.getWorld())) continue;
+            boolean same = o.brain.getTarget() == t || (en.getValue().contract != null && en.getValue().contract.equals(t.getUniqueId()));
+            if (same && o.body.getLocation().distanceSquared(t.getLocation()) < mine) n++;
+        }
+        return n;
+    }
+
+    private static boolean inWeb(LivingEntity e) {
+        return e.getLocation().getBlock().getType() == Material.COBWEB || e.getEyeLocation().getBlock().getType() == Material.COBWEB;
+    }
+
+    private boolean placeWeb(NullRod.Pair p, LivingEntity t) {
+        org.bukkit.block.Block b = t.getLocation().getBlock();
+        if (!b.getType().isAir()) return false;
+        b.setType(Material.COBWEB, false);
+        webs.put(b, System.currentTimeMillis() + c().getInt("web-seconds", 5) * 1000L);
+        p.body.swingOffHand();
+        b.getWorld().playSound(b.getLocation(), Sound.BLOCK_WOOL_PLACE, 1f, 0.8f);
+        return true;
+    }
+
+    /** Assassins slash through any cobweb they stand in, like a player with a sword. */
+    private void cutWebs(NullRod.Pair p) {
+        for (Location l : new Location[]{p.body.getLocation(), p.body.getLocation().add(0, 1, 0)}) {
+            org.bukkit.block.Block b = l.getBlock();
+            if (b.getType() != Material.COBWEB) continue;
+            b.setType(Material.AIR, false);
+            webs.remove(b);
+            p.body.swingMainHand();
+            b.getWorld().playSound(l, Sound.BLOCK_WOOL_BREAK, 1f, 1.2f);
+        }
+    }
+
+    private void clearWebs(boolean all) {
+        long now = System.currentTimeMillis();
+        webs.entrySet().removeIf(en -> {
+            if (!all && now < en.getValue()) return false;
+            if (en.getKey().getType() == Material.COBWEB) en.getKey().setType(Material.AIR, false);
+            return true;
+        });
     }
 
     /** A spot `distance` blocks from the victim, high in the sky. Pack members fly in a wide V. */
@@ -764,10 +1026,22 @@ final class SupremeAI implements Listener {
 
     /** Teleport 100 blocks out, put on the elytra and start flying in. */
     private void approach(NullRod.Pair p, St s, Player v) {
-        approach(p, s, v, spot(v, R().nextDouble() * Math.PI * 2, s.wraith ? s.idx : 0));
+        double ang = R().nextDouble() * Math.PI * 2;
+        approach(p, s, v, s.assn ? groundSpot(v, ang, s.idx) : spot(v, ang, s.wraith ? s.idx : 0));
     }
 
     private void approach(NullRod.Pair p, St s, Player v, Location start) {
+        if (s.assn) { // on foot: appear 100 blocks out and sprint in
+            endRun(p, s);
+            p.body.getWorld().spawnParticle(Particle.REVERSE_PORTAL, p.body.getLocation().add(0, 1, 0), 40, 0.4, 1, 0.4, 0.1);
+            p.body.teleport(start);
+            p.brain.teleport(start);
+            start.getWorld().spawnParticle(Particle.DUST, start.clone().add(0, 1, 0), 25, 0.3, 0.8, 0.3, 0, new Particle.DustOptions(org.bukkit.Color.RED, 1.5f));
+            p.manual = true;
+            s.mode = Mode.RUN;
+            s.t = 0;
+            return;
+        }
         endFlight(p, s);
         if (s.wraith) hold(p, s.mace);
         p.manual = true;
@@ -828,29 +1102,30 @@ final class SupremeAI implements Listener {
         boolean first = true;
         for (Map.Entry<java.util.UUID, List<NullRod.Pair>> crew : crews.entrySet()) {
             List<NullRod.Pair> team = crew.getValue();
-            boolean wraiths = team.get(0).wraith;
-            String who = wraiths ? "§3The Wraiths" : "§4The Supreme Commander";
-            List<ItemStack> boxes = first ? box(loot, e.getPlayer().getName(), wraiths) : List.of();
+            int kind = kind(team.get(0));
+            String who = WHO[kind];
+            List<ItemStack> boxes = first ? box(loot, e.getPlayer().getName(), kind) : List.of();
             first = false;
             for (NullRod.Pair p : team) { St s = all.get(p); if (s != null) s.contract = null; }
             tellOwner(team.get(0), who + " §7killed §f" + e.getPlayer().getName() + "§7"
-                    + (boxes.isEmpty() ? (e.getKeepInventory() ? " (keepInventory is on: no loot)." : ".") : " and is bringing back the loot..."));
+                    + (boxes.isEmpty() ? (e.getKeepInventory() ? " (keepInventory is on: no loot)." : ".") : (kind == 0 ? " and is" : " and are") + " bringing back the loot..."));
             Bukkit.getScheduler().runTaskLater(plugin, () -> returnHome(crew.getKey(), team, boxes, e.getPlayer().getName()), 30L);
         }
     }
 
     /** Pack items into shulker boxes (27 each). Shulker boxes from the loot are handed over as they are. */
-    private static List<ItemStack> box(List<ItemStack> loot, String victim, boolean wraiths) {
+    private static List<ItemStack> box(List<ItemStack> loot, String victim, int kind) {
         List<ItemStack> out = new ArrayList<>(), rest = new ArrayList<>();
         for (ItemStack it : loot) if (org.bukkit.Tag.SHULKER_BOXES.isTagged(it.getType())) out.add(it); else rest.add(it);
         for (int i = 0; i < rest.size(); i += 27) {
-            ItemStack box = new ItemStack(wraiths ? Material.BLUE_SHULKER_BOX : Material.BLACK_SHULKER_BOX);
+            ItemStack box = new ItemStack(kind == 1 ? Material.BLUE_SHULKER_BOX : kind == 2 ? Material.RED_SHULKER_BOX : Material.BLACK_SHULKER_BOX);
             org.bukkit.inventory.meta.BlockStateMeta meta = (org.bukkit.inventory.meta.BlockStateMeta) box.getItemMeta();
             org.bukkit.block.ShulkerBox sb = (org.bukkit.block.ShulkerBox) meta.getBlockState();
             sb.getInventory().setContents(rest.subList(i, Math.min(rest.size(), i + 27)).toArray(new ItemStack[0]));
             meta.setBlockState(sb);
-            meta.displayName(net.kyori.adventure.text.Component.text("Loot of " + victim, wraiths
-                    ? net.kyori.adventure.text.format.NamedTextColor.BLUE : net.kyori.adventure.text.format.NamedTextColor.DARK_RED)
+            meta.displayName(net.kyori.adventure.text.Component.text("Loot of " + victim, kind == 1
+                    ? net.kyori.adventure.text.format.NamedTextColor.BLUE : kind == 2 ? net.kyori.adventure.text.format.NamedTextColor.RED
+                    : net.kyori.adventure.text.format.NamedTextColor.DARK_RED)
                     .decoration(net.kyori.adventure.text.format.TextDecoration.ITALIC, false));
             box.setItemMeta(meta);
             out.add(box);
@@ -865,7 +1140,12 @@ final class SupremeAI implements Listener {
         for (NullRod.Pair p : team) {
             if (!p.body.isValid()) continue;
             St s = all.get(p);
-            if (s != null) { use(p); if (s.mode == Mode.LUNGE || s.mode == Mode.RIPTIDE) endDash(p, s, 40); endFlight(p, s); }
+            if (s != null) {
+                use(p);
+                if (s.mode == Mode.LUNGE || s.mode == Mode.RIPTIDE) endDash(p, s, 40);
+                if (s.mode == Mode.RUN) endRun(p, s);
+                endFlight(p, s);
+            }
             if (o == null) continue;
             double a = i++ * Math.PI * 2 / Math.max(1, team.size());
             Location l = o.getLocation().add(Math.cos(a) * 2.5, 0, Math.sin(a) * 2.5);
@@ -874,35 +1154,37 @@ final class SupremeAI implements Listener {
             p.body.getWorld().spawnParticle(Particle.REVERSE_PORTAL, p.body.getLocation().add(0, 1, 0), 40, 0.3, 1, 0.3, 0.1);
             p.body.teleport(l);
             p.brain.teleport(l);
-            l.getWorld().spawnParticle(p.wraith ? Particle.SOUL_FIRE_FLAME : Particle.PORTAL, l.clone().add(0, 1, 0), 30, 0.3, 0.8, 0.3, 0.05);
+            if (p.wraith) l.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME, l.clone().add(0, 1, 0), 30, 0.3, 0.8, 0.3, 0.05);
+            else if (p.assassin) l.getWorld().spawnParticle(Particle.DUST, l.clone().add(0, 1, 0), 20, 0.3, 0.8, 0.3, 0, new Particle.DustOptions(org.bukkit.Color.RED, 1.4f));
+            else l.getWorld().spawnParticle(Particle.PORTAL, l.clone().add(0, 1, 0), 30, 0.3, 0.8, 0.3, 0.05);
         }
         if (boxes.isEmpty()) return;
         if (o == null) {
             pendingLoot.computeIfAbsent(ownerId, k -> new ArrayList<>()).addAll(boxes);
             return;
         }
-        give(o, boxes, victim, team.get(0).wraith);
+        give(o, boxes, victim, WHO[kind(team.get(0))]);
     }
 
-    private void give(Player o, List<ItemStack> boxes, String victim, boolean wraiths) {
+    private void give(Player o, List<ItemStack> boxes, String victim, String who) {
         for (ItemStack left : o.getInventory().addItem(boxes.toArray(new ItemStack[0])).values())
             o.getWorld().dropItemNaturally(o.getLocation(), left);
         o.playSound(o.getLocation(), Sound.BLOCK_SHULKER_BOX_CLOSE, 1f, 1f);
-        o.sendMessage((wraiths ? "§3The Wraiths" : "§4The Supreme Commander") + " §7brought you §f" + victim + "§7's loot ("
+        o.sendMessage(who + " §7brought you §f" + victim + "§7's loot ("
                 + boxes.size() + " shulker box" + (boxes.size() == 1 ? "" : "es") + ").");
     }
 
     @EventHandler
     public void onOwnerJoin(org.bukkit.event.player.PlayerJoinEvent e) {
         List<ItemStack> boxes = pendingLoot.remove(e.getPlayer().getUniqueId());
-        if (boxes != null) Bukkit.getScheduler().runTaskLater(plugin, () -> give(e.getPlayer(), boxes, "your victims", false), 40L);
+        if (boxes != null) Bukkit.getScheduler().runTaskLater(plugin, () -> give(e.getPlayer(), boxes, "your victims", "§4Your hunters"), 40L);
     }
 
     /** Tell the owner when the Supreme Commander or a Wraith is killed (after all totems). */
     @EventHandler(priority = EventPriority.LOWEST)
     public void onPairDeath(org.bukkit.event.entity.EntityDeathEvent e) {
         NullRod.Pair p = rod.pairOfBody(e.getEntity().getUniqueId());
-        if (p == null || !(p.supreme || p.wraith)) return;
+        if (p == null || !(p.supreme || p.wraith || p.assassin)) return;
         Entity k = e.getDamageSource().getCausingEntity();
         String by = k != null ? (k instanceof Player kp ? kp.getName() : k.getName())
                 : e.getDamageSource().getDamageType().getKey().getKey().replace('_', ' ');
@@ -910,6 +1192,12 @@ final class SupremeAI implements Listener {
         String job = s != null && s.contract != null ? " §7(contract on §f" + s.contractName + "§7 failed)" : "";
         if (p.supreme) {
             tellOwner(p, "§4Your Supreme Commander was killed by §f" + by + job + "§4.");
+        } else if (p.assassin) {
+            int left = 0;
+            for (NullRod.Pair x : rod.assassinsOf(p.owner)) if (x != p && x.body.getHealth() > 0) left++;
+            String name = p.body.getName();
+            tellOwner(p, left > 0 ? "§cNull Assassin §f" + name + "§c was killed by §f" + by + "§c. " + left + " left." + job
+                    : "§cYour whole Null Assassin pack was wiped out by §f" + by + "§c." + job);
         } else {
             int left = 0;
             for (NullRod.Pair x : rod.wraithsOf(p.owner)) if (x != p && x.body.getHealth() > 0) left++;
@@ -918,15 +1206,170 @@ final class SupremeAI implements Listener {
         }
     }
 
+    // ---------------------------------------------------------------- Supreme: secret weapons + orbital strikes
+
+    SecretWeapons weapons; // set by the plugin
+
+    private static final List<String> ORBITALS = List.of("stab", "wither_stab", "anvil", "dripstone", "warden_nuke",
+            "creeper_nuke", "nuke", "wither_nuke", "anvil_nuke", "dripstone_nuke", "tntcart_nuke");
+
+    private ConfigurationSection wcfg() {
+        ConfigurationSection s = sec("null-rod.supreme").getConfigurationSection("weapons");
+        return s != null ? s : sec("null-rod.supreme").createSection("weapons");
+    }
+
+    /**
+     * The Supreme picks the right weapon for the moment:
+     * runner far away -> Freeze Ray / Trapdoor; up on a pillar -> Swap; close -> Chicken Curse, Yeet (then he
+     * dives on them), Mirror clone, Homing arrows, Bat Bomb, Ghost Cloak; owner far enough away -> Black Hole,
+     * Lightning Storm and (on contracts) orbital strikes. He can't be hurt by his own weapons for a while.
+     */
+    private boolean useWeapon(NullRod.Pair p, St s, LivingEntity t) {
+        ConfigurationSection w = wcfg();
+        if (!w.getBoolean("enabled", true)) return false;
+        Player owner = p.owner == null ? null : Bukkit.getPlayer(p.owner);
+        if (owner == null) return false;
+        Location me = p.body.getLocation(), tl = t.getLocation();
+        double d = me.distance(tl), dy = tl.getY() - me.getY();
+        s.weaponCd = 30; // nothing fitting: look again in 1.5 s
+        if (d > w.getDouble("max-range", 60) || R().nextDouble() > w.getDouble("chance", 0.6)) return false;
+        double ownerDist = owner.getWorld().equals(tl.getWorld()) ? owner.getLocation().distance(tl) : 1e9;
+        boolean ownerSafe = ownerDist > w.getDouble("owner-safe-distance", 20);
+        boolean flying = t.isGliding() || (t instanceof Player pl && pl.isFlying());
+        List<String> opts = new ArrayList<>();
+        if (flying) { opts.add("freeze"); opts.add("homing"); }
+        else if (d > 16) { opts.add("freeze"); opts.add("trapdoor"); opts.add("batbomb"); }
+        else {
+            if (t instanceof Player) opts.add("chicken");
+            opts.add("trapdoor"); opts.add("yeet"); opts.add("mirror"); opts.add("homing"); opts.add("ghost"); opts.add("batbomb");
+        }
+        if (dy > 4 && d < 40) opts.add("swap");
+        if (ownerSafe) { opts.add("blackhole"); opts.add("storm"); }
+        List<String> allowed = w.getStringList("secret");
+        if (!allowed.isEmpty()) opts.retainAll(allowed);
+
+        // Orbital strike (OrbitalPlus) - the big guns.
+        boolean orbitalsOk = Bukkit.getPluginManager().isPluginEnabled("OrbitalPlus")
+                && (s.contract != null || !w.getBoolean("orbitals-only-on-contracts", true))
+                && ownerDist > w.getDouble("orbital-owner-safe-distance", 50)
+                && R().nextDouble() < w.getDouble("orbital-chance", 0.35);
+        if (orbitalsOk) {
+            List<String> types = w.getStringList("orbitals");
+            if (types.isEmpty()) types = ORBITALS;
+            String type = types.get(R().nextInt(types.size()));
+            String cmd = String.format(java.util.Locale.ROOT, "orbital strike %s %.1f %.1f %.1f %s", type, tl.getX(), tl.getY(), tl.getZ(), tl.getWorld().getName());
+            s.immuneUntil = System.currentTimeMillis() + w.getLong("immune-seconds", 20) * 1000L;
+            Bukkit.dispatchCommand(Bukkit.getConsoleSender(), cmd);
+            tl.getWorld().strikeLightningEffect(me);
+            announce(owner, "ORBITAL STRIKE: " + type.replace('_', ' '));
+            s.weaponCd = w.getInt("orbital-cooldown-seconds", 30) * 20;
+            return true;
+        }
+        if (opts.isEmpty()) return false;
+        String id = opts.get(R().nextInt(opts.size()));
+        boolean ok = switch (id) {
+            case "homing" -> { homing(p, t); yield true; }
+            case "ghost" -> { ghost(p); yield true; }
+            case "swap" -> { swap(p, t); yield true; }
+            default -> weapons != null && weapons.npcUse(id, owner, p.body, t);
+        };
+        if (!ok) return false;
+        p.body.swingMainHand();
+        s.immuneUntil = System.currentTimeMillis() + w.getLong("immune-seconds", 20) * 1000L;
+        s.weaponCd = w.getInt("cooldown-seconds", 10) * 20;
+        announce(owner, NAMES.getOrDefault(id, id));
+        if (id.equals("yeet") || id.equals("trapdoor")) s.diveCd = 0; // follow up: dive on them
+        return true;
+    }
+
+    private static final Map<String, String> NAMES = Map.of("blackhole", "Black Hole", "storm", "Lightning Storm",
+            "freeze", "Freeze Ray", "mirror", "Mirror Clone", "trapdoor", "Trapdoor", "chicken", "Chicken Curse",
+            "yeet", "Yeet", "batbomb", "Bat Bomb", "homing", "Homing Arrows", "ghost", "Ghost Cloak");
+
+    private void announce(Player owner, String what) {
+        if (wcfg().getBoolean("tell-owner", true))
+            owner.sendActionBar(net.kyori.adventure.text.Component.text("Supreme Commander used: " + what,
+                    net.kyori.adventure.text.format.NamedTextColor.DARK_RED));
+    }
+
+    private void homing(NullRod.Pair p, LivingEntity t) {
+        int n = wcfg().getInt("homing-arrows", 12);
+        double dmg = wcfg().getDouble("homing-damage", 3.0);
+        for (int i = 0; i < n; i++) {
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                if (!p.body.isValid() || !t.isValid()) return;
+                Location eye = p.body.getEyeLocation();
+                Vector dir = t.getLocation().add(0, 1, 0).toVector().subtract(eye.toVector()).normalize()
+                        .add(new Vector(R().nextDouble(-0.4, 0.4), R().nextDouble(0, 0.4), R().nextDouble(-0.4, 0.4)));
+                org.bukkit.entity.Arrow a = p.body.launchProjectile(org.bukkit.entity.Arrow.class, dir.normalize().multiply(1.6));
+                a.setPickupStatus(AbstractArrow.PickupStatus.DISALLOWED);
+                a.setDamage(dmg);
+                a.setPersistent(false);
+                eye.getWorld().playSound(eye, Sound.ENTITY_ARROW_SHOOT, 0.6f, 1.4f);
+                final int[] age = {0};
+                Bukkit.getScheduler().runTaskTimer(plugin, task -> {
+                    if (!a.isValid() || a.isInBlock() || ++age[0] > 200 || !t.isValid() || t.isDead()) { task.cancel(); if (a.isValid()) a.remove(); return; }
+                    Vector want = t.getLocation().add(0, t.getHeight() * 0.6, 0).toVector().subtract(a.getLocation().toVector());
+                    if (want.lengthSquared() < 0.01) return;
+                    a.setVelocity(a.getVelocity().multiply(0.6).add(want.normalize().multiply(0.9)).normalize().multiply(1.8));
+                    a.getWorld().spawnParticle(Particle.CRIT, a.getLocation(), 1, 0, 0, 0, 0);
+                }, 2L, 1L);
+            }, i / 2);
+        }
+    }
+
+    /** Ghost Cloak: nobody can see him (armor too) for a few seconds. */
+    private void ghost(NullRod.Pair p) {
+        int secs = wcfg().getInt("ghost-seconds", 6);
+        for (Player o : Bukkit.getOnlinePlayers()) o.hideEntity(plugin, p.body);
+        p.body.getWorld().spawnParticle(Particle.LARGE_SMOKE, p.body.getLocation().add(0, 1, 0), 30, 0.3, 0.6, 0.3, 0.02);
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            if (!p.body.isValid()) return;
+            for (Player o : Bukkit.getOnlinePlayers()) o.showEntity(plugin, p.body);
+        }, secs * 20L);
+    }
+
+    /** Swap places with a target who is up on a pillar / high ground. */
+    private void swap(NullRod.Pair p, LivingEntity t) {
+        Location a = p.body.getLocation(), b = t.getLocation();
+        Location toT = a.clone(); toT.setYaw(b.getYaw()); toT.setPitch(b.getPitch());
+        t.teleport(toT);
+        p.body.teleport(b);
+        p.brain.teleport(b);
+        for (Location l : new Location[]{a, b}) {
+            l.getWorld().spawnParticle(Particle.REVERSE_PORTAL, l.clone().add(0, 1, 0), 50, 0.3, 0.8, 0.3, 0.1);
+            l.getWorld().playSound(l, Sound.ENTITY_ENDERMAN_TELEPORT, 1.5f, 1.2f);
+        }
+    }
+
+    /** After using a weapon the Supreme can't be hurt by explosions, lightning, falling blocks etc. for a while. */
+    @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
+    public void onOwnWeapon(EntityDamageEvent e) {
+        NullRod.Pair p = rod.pairOfBody(e.getEntity().getUniqueId());
+        if (p == null || !p.supreme) return;
+        St s = all.get(p);
+        if (s == null || System.currentTimeMillis() > s.immuneUntil) return;
+        switch (e.getCause()) {
+            case LIGHTNING, BLOCK_EXPLOSION, ENTITY_EXPLOSION, FALLING_BLOCK, FIRE, FIRE_TICK, MAGIC, WITHER,
+                 SONIC_BOOM, CONTACT, SUFFOCATION, FALL, FREEZE -> e.setCancelled(true);
+            case PROJECTILE -> {
+                if (e instanceof org.bukkit.event.entity.EntityDamageByEntityEvent ed && ed.getDamager() instanceof Projectile pr
+                        && !(pr.getShooter() instanceof Player)) e.setCancelled(true);
+            }
+            default -> { }
+        }
+    }
+
     // ---------------------------------------------------------------- totems
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onHurt(EntityDamageEvent e) {
         NullRod.Pair p = rod.pairOfBody(e.getEntity().getUniqueId());
-        if (p == null || !(p.supreme || p.wraith) || p.totems <= 0) return;
+        if (p == null || !(p.supreme || p.wraith || p.assassin) || p.totems <= 0) return;
         if (e.getFinalDamage() < p.body.getHealth()) return;
         e.setCancelled(true);
         p.totems--;
+        if (p.assassin && p.totems <= 0) p.body.getEquipment().setItemInOffHand(null); // last totem used up
         p.body.setHealth(Math.max(1, maxHp(p) * 0.25));
         try { p.body.playEffect(EntityEffect.valueOf("PROTECTED_FROM_DEATH")); }
         catch (Throwable ex) { try { p.body.playEffect(EntityEffect.valueOf("TOTEM_RESURRECT")); } catch (Throwable ignored) { } }
@@ -966,6 +1409,7 @@ final class SupremeAI implements Listener {
 
     /** Put back his chestplate if the plugin stops mid-flight. */
     void cleanup() {
+        clearWebs(true);
         for (Map.Entry<NullRod.Pair, St> en : all.entrySet())
             if (en.getValue().chest != null && en.getKey().body.isValid()) en.getKey().body.getEquipment().setChestplate(en.getValue().chest);
         all.clear();

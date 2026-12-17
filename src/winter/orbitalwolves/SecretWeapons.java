@@ -235,6 +235,34 @@ final class SecretWeapons implements Listener, CommandExecutor, TabCompleter {
 
     private void miss(Player p) { p.sendActionBar(Component.text("Nothing there to aim at.", NamedTextColor.RED)); }
 
+    /**
+     * The Supreme Commander fires a secret weapon (on behalf of his owner) from `user` at `t`.
+     * Returns false if that weapon doesn't work here.
+     */
+    boolean npcUse(String id, Player owner, LivingEntity user, LivingEntity t) {
+        switch (id) {
+            case "blackhole" -> blackHole(owner, t.getLocation());
+            case "storm" -> storm(owner, t.getLocation());
+            case "freeze" -> freeze(owner, t);
+            case "mirror" -> mirror(owner, t);
+            case "trapdoor" -> trapdoor(owner, t);
+            case "chicken" -> { if (!(t instanceof Player tp) || cursed.containsKey(tp.getUniqueId())) return false; chicken(tp); }
+            case "yeet" -> yeet(t);
+            case "batbomb" -> {
+                Vector dir = t.getLocation().add(0, 1, 0).toVector().subtract(user.getEyeLocation().toVector());
+                if (dir.lengthSquared() < 0.01) return false;
+                Snowball s = user.launchProjectile(Snowball.class, dir.normalize().multiply(2.0));
+                s.setItem(new ItemStack(Material.ECHO_SHARD));
+                s.getPersistentDataContainer().set(projKey, PersistentDataType.STRING, "batbomb:" + owner.getUniqueId());
+                user.getWorld().playSound(user.getLocation(), Sound.ENTITY_SNOWBALL_THROW, 1f, 0.5f);
+                return true;
+            }
+            default -> { return false; }
+        }
+        beam(user.getEyeLocation(), t.getLocation().add(0, 1, 0), Particle.ENCHANTED_HIT);
+        return true;
+    }
+
     // ================================================================ 1. black hole
 
     private void blackHole(Player owner, Location c) {

@@ -86,6 +86,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         int totems = 0;            // extra lives
         boolean worker = false;    // a Worker Null (digs, mines, farms, collects; never fights)
         boolean wraith = false;    // an invisible Wraith (pack of 12, PvP AI)
+        boolean assassin = false;  // a Null Assassin (pack of 35, sword PvP AI)
         double damage = -1;        // -1 = use config damage
         long expireAt = 0;         // 0 = stays until killed
         Pair(Wolf brain, Mannequin body, UUID owner) { this.brain = brain; this.body = body; this.owner = owner; }
@@ -260,6 +261,111 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
                 gear(Material.MACE, Enchantment.DENSITY, 5, Enchantment.BREACH, 4, Enchantment.WIND_BURST, 3, Enchantment.FIRE_ASPECT, 2, Enchantment.UNBREAKING, 3),
                 gear(Material.NETHERITE_SPEAR, Enchantment.SHARPNESS, 5, Enchantment.LUNGE, 3, Enchantment.FIRE_ASPECT, 2, Enchantment.UNBREAKING, 3),
                 gear(Material.TRIDENT, Enchantment.RIPTIDE, 3, Enchantment.IMPALING, 5, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1));
+        return p;
+    }
+
+    // ---------------------------------------------------------------- Null Assassin Rod (pack of 35)
+
+    private NamespacedKey assassinKey() { return new NamespacedKey(plugin, "assassin_rod"); }
+
+    private ConfigurationSection asn() {
+        ConfigurationSection c = plugin.getConfig().getConfigurationSection("null-rod.assassin");
+        return c != null ? c : plugin.getConfig().createSection("null-rod.assassin");
+    }
+
+    ItemStack assassinRod() {
+        ItemStack it = new ItemStack(Material.FISHING_ROD);
+        ItemMeta m = it.getItemMeta();
+        m.displayName(Component.text("Null Assassin Rod", NamedTextColor.RED, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+        m.lore(List.of(
+                Component.text("Right-click: a pack of " + asn().getInt("pack-size", 35) + " Null Assassins", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("appears around where you look.", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("Swords, cobwebs, totems. Pure PvP.", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false),
+                Component.text("Sneak + right-click: send them away", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false)));
+        m.setEnchantmentGlintOverride(true);
+        m.setUnbreakable(true);
+        m.getPersistentDataContainer().set(assassinKey(), PersistentDataType.BYTE, (byte) 1);
+        it.setItemMeta(m);
+        return it;
+    }
+
+    private boolean isAssassinRod(ItemStack it) {
+        return it != null && it.hasItemMeta() && it.getItemMeta().getPersistentDataContainer().has(assassinKey(), PersistentDataType.BYTE);
+    }
+
+    List<Pair> assassinsOf(UUID owner) {
+        List<Pair> out = new ArrayList<>();
+        for (Pair p : byBrain.values()) if (p.assassin && p.owner.equals(owner) && p.body.isValid()) out.add(p);
+        return out;
+    }
+
+    private void useAssassins(Player p) {
+        UUID me = p.getUniqueId();
+        if (p.isSneaking()) {
+            int n = 0;
+            for (Pair x : assassinsOf(me)) { removePair(x); n++; }
+            p.sendActionBar(Component.text(n > 0 ? "The Null Assassins vanish." : "No Null Assassins to send away.", NamedTextColor.RED));
+            return;
+        }
+        if (!assassinsOf(me).isEmpty()) { p.sendActionBar(Component.text("Your Null Assassins are already here.", NamedTextColor.RED)); return; }
+        UUID cdKey = new UUID(me.getMostSignificantBits() ^ 0x415353415353L, ~me.getLeastSignificantBits() ^ 7);
+        long now = System.currentTimeMillis(), wait = cooldown.getOrDefault(cdKey, 0L) - now;
+        if (wait > 0) { p.sendActionBar(Component.text("Assassin Rod recharging: " + (wait / 1000 + 1) + "s", NamedTextColor.RED)); return; }
+        cooldown.put(cdKey, now + asn().getInt("cooldown-seconds", 60) * 1000L);
+        Block tb = p.getTargetBlockExact(cfg().getInt("target-range", 300), FluidCollisionMode.NEVER);
+        Location center = tb != null ? tb.getLocation().add(0.5, 1, 0.5) : p.getLocation();
+        int n = asn().getInt("pack-size", 35);
+        World w = center.getWorld();
+        w.playSound(center, Sound.ENTITY_EVOKER_PREPARE_SUMMON, 2f, 0.6f);
+        for (int i = 0; i < n; i++) {
+            double a = i * Math.PI * 2 / n, r = 4 + (i % 3) * 1.6;
+            Location l = center.clone().add(Math.cos(a) * r, 0, Math.sin(a) * r);
+            l.setY(w.getHighestBlockYAt(l) + 1);
+            if (Math.abs(l.getY() - center.getY()) > 6) l = center.clone();
+            w.spawnParticle(Particle.DUST, l.clone().add(0, 1, 0), 20, 0.3, 0.8, 0.3, 0, new Particle.DustOptions(org.bukkit.Color.RED, 1.4f));
+            spawnAssassin(p, l, i);
+        }
+        p.sendActionBar(Component.text("The Null Assassins have arrived.", NamedTextColor.RED));
+    }
+
+    /** Name like _gapbey7b_ : underscore, 8 random letters/digits, underscore. */
+    private static String assassinName() {
+        String abc = "abcdefghijklmnopqrstuvwxyz0123456789";
+        ThreadLocalRandom r = ThreadLocalRandom.current();
+        StringBuilder sb = new StringBuilder("_");
+        for (int i = 0; i < 8; i++) sb.append(abc.charAt(r.nextInt(abc.length())));
+        return sb.append('_').toString();
+    }
+
+    /** A Null Assassin: black skin, max netherite with red (redstone) flow trims, netherite sword, totems. */
+    Pair spawnAssassin(Player owner, Location l, int idx) {
+        ConfigurationSection c = asn();
+        String name = assassinName();
+        var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
+        String tex = cfg().getString("skin-texture", "block/black_concrete");
+        if (tex != null && !tex.isBlank()) profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
+        Pair p = spawn(owner, l, profile.build(), name, null);
+        p.assassin = true;
+        p.noBite = true;
+        p.dropGear = false;
+        p.totems = c.getInt("totems", 3);
+        EntityEquipment eq = p.body.getEquipment();
+        TrimMaterial mat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_MATERIAL).get(NamespacedKey.minecraft(c.getString("trim-material", "redstone")));
+        TrimPattern pat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_PATTERN).get(NamespacedKey.minecraft(c.getString("trim-pattern", "flow")));
+        if (mat != null && pat != null) {
+            eq.setHelmet(trim(eq.getHelmet(), mat, pat));
+            eq.setChestplate(trim(eq.getChestplate(), mat, pat));
+            eq.setLeggings(trim(eq.getLeggings(), mat, pat));
+            eq.setBoots(trim(eq.getBoots(), mat, pat));
+        }
+        if (p.totems > 0) eq.setItemInOffHand(new ItemStack(Material.TOTEM_OF_UNDYING));
+        try { eq.setDropChance(EquipmentSlot.OFF_HAND, 0f); } catch (Throwable ignored) { }
+        p.body.customName(Component.text(name, NamedTextColor.RED));
+        double hp = c.getDouble("health", 20.0);
+        var maxHp = p.body.getAttribute(Attribute.MAX_HEALTH);
+        if (maxHp != null) maxHp.setBaseValue(hp);
+        p.body.setHealth(hp);
+        supremeAI.addAssassin(p, idx);
         return p;
     }
 
@@ -487,6 +593,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         ItemStack held = p.getInventory().getItemInMainHand();
         if (isSupremeRod(held)) { e.setCancelled(true); useSupreme(p); return; }
         if (isWraithRod(held)) { e.setCancelled(true); useWraith(p); return; }
+        if (isAssassinRod(held)) { e.setCancelled(true); useAssassins(p); return; }
         boolean royal = isRoyalRod(held);
         if (!royal && !isRod(held)) return;
         e.setCancelled(true); // no fishing bobber
@@ -709,7 +816,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     @EventHandler(ignoreCancelled = true)
     public void onFish(PlayerFishEvent e) {
         ItemStack h = e.getPlayer().getInventory().getItemInMainHand();
-        if (isRod(h) || isRoyalRod(h) || isSupremeRod(h) || isWraithRod(h)) e.setCancelled(true);
+        if (isRod(h) || isRoyalRod(h) || isSupremeRod(h) || isWraithRod(h) || isAssassinRod(h)) e.setCancelled(true);
     }
 
     // ---------------------------------------------------------------- summoning
@@ -827,7 +934,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
     private int count(UUID owner, boolean royal) {
         int n = 0;
-        for (Pair p : byBrain.values()) if (p.owner.equals(owner) && p.royal == royal && !p.worker && !p.wraith) n++;
+        for (Pair p : byBrain.values()) if (p.owner.equals(owner) && p.royal == royal && !p.worker && !p.wraith && !p.assassin) n++;
         return n;
     }
 
@@ -839,7 +946,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         for (Pair p : new ArrayList<>(byBrain.values())) {
             if (owner != null && !p.owner.equals(owner)) continue;
             if (royal != null && p.royal != royal) continue;
-            if (royal != null && (p.worker || p.wraith)) continue; // workers and wraiths are sent away with their own rod
+            if (royal != null && (p.worker || p.wraith || p.assassin)) continue; // these are sent away with their own rod
             p.body.getWorld().spawnParticle(Particle.PORTAL, p.body.getLocation().add(0, 1, 0), 40, 0.3, 0.8, 0.3, 0.5);
             remove(p);
             n++;

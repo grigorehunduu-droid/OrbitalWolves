@@ -46,6 +46,11 @@ commands:
     usage: /wraith kill <player>
     aliases: [wraiths, wr]
     permission: orbitalwolves.nullrod
+  nassassin:
+    description: Null Assassin pack (give, kill <player>, status, stop)
+    usage: /nassassin kill <player>
+    aliases: [nassassins, nas, nullassassin]
+    permission: orbitalwolves.nullrod
 permissions:
   orbitalwolves.worker:
     description: Command your own Worker Nulls
