@@ -1,4 +1,4 @@
-﻿# Buffs for wolves spawned by the OrbitalPlus wolf strike.
+# Buffs for wolves spawned by the OrbitalPlus wolf strike.
 # Levels: 1 = level I, 2 = level II ... 0 = off.  After editing: restart the server.
 armor: true
 invisibility: true
@@ -30,7 +30,7 @@ null-rod:
   pearl-height: 40      # pearls fall from this many blocks above the target
   warning-ticks: 20     # beam before the pearls drop (20 = 1 second)
   drop-gear: true       # Nulls drop their full enchanted netherite armor + sword when killed
-  attack-nearby-on-landing: true   # Nulls jump the closest other player within 12 blocks of where they land
+  attack-nearby-on-landing: false  # false = Nulls never attack on sight, only whoever hits you / you hit / hits them
   damage: 17.0          # one hit = netherite sword + Sharpness V + Strength II
   health: 20.0
   strength-level: 2
@@ -38,6 +38,13 @@ null-rod:
   # (secret weapons settings are at the bottom of this file)
   # Skin = any texture from the game, e.g. block/black_concrete (fully black). Empty '' = normal skins.
   skin-texture: block/black_concrete
+  # Every legion (one rod use) also gets 1 Commander: name of only underscores, max mace, bigger and tougher.
+  commander:
+    enabled: true
+    name: '__________'
+    damage: 24.0        # one mace hit (plus a launch into the air)
+    health: 40.0
+    size: 1.2           # 1.0 = normal player size
 
 # Secret weapons (/sw give <weapon|all>). Owner only.
 weapons:

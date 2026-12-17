@@ -48,6 +48,7 @@ import org.bukkit.event.block.Action;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.event.entity.EntityTargetEvent;
 import org.bukkit.event.player.PlayerFishEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
@@ -70,13 +71,14 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     static final class Pair {
         final Wolf brain; final Mannequin body; final UUID owner;
         boolean dropGear = true;   // mirrors never drop (their gear is a copy)
+        boolean commander = false; // the mace-wielding leader of a legion
         double damage = -1;        // -1 = use config damage
         long expireAt = 0;         // 0 = stays until killed
         Pair(Wolf brain, Mannequin body, UUID owner) { this.brain = brain; this.body = body; this.owner = owner; }
     }
 
     private final OrbitalWolves plugin;
-    private final NamespacedKey rodKey, sizeKey, pearlKey;
+    private final NamespacedKey rodKey, sizeKey, pearlKey, commanderKey;
     private final Map<UUID, Pair> byBrain = new HashMap<>();
     private final Map<UUID, Pair> byBody = new HashMap<>();
     private final Map<UUID, Long> cooldown = new HashMap<>();
@@ -86,6 +88,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         this.rodKey = new NamespacedKey(plugin, "null_rod");
         this.sizeKey = new NamespacedKey(plugin, "null_rod_size");
         this.pearlKey = new NamespacedKey(plugin, "null_pearl");
+        this.commanderKey = new NamespacedKey(plugin, "null_commander");
         Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 1L, 1L);
     }
 
@@ -118,6 +121,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
                 Component.text("Right-click: rain " + n + " null pearls", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
                 Component.text("where you look. A Null spawns", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
                 Component.text("where each pearl lands.", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("+1 Commander with a mace.", NamedTextColor.GOLD).decoration(TextDecoration.ITALIC, false),
                 Component.text("Sneak + right-click: send them away", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false)));
         m.setEnchantmentGlintOverride(true);
         m.setUnbreakable(true);
@@ -176,8 +180,12 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         p.sendActionBar(Component.text("Null strike incoming: " + n + " pearl(s)", NamedTextColor.LIGHT_PURPLE));
 
         String owner = p.getUniqueId().toString();
-        for (int i = 0; i < n; i++) {
+        // Every legion gets one extra pearl: it lands first and becomes the mace Commander.
+        boolean withCommander = cfg().getBoolean("commander.enabled", true);
+        int total = n + (withCommander ? 1 : 0);
+        for (int i = 0; i < total; i++) {
             long delay = warn + i * 2L;
+            boolean isCommander = withCommander && i == 0;
             Bukkit.getScheduler().runTaskLater(plugin, () -> {
                 ThreadLocalRandom r = ThreadLocalRandom.current();
                 double ang = r.nextDouble(Math.PI * 2), dist = Math.sqrt(r.nextDouble()) * spread;
@@ -185,6 +193,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
                 w.spawn(from, EnderPearl.class, pearl -> {
                     pearl.setVelocity(new Vector(0, -1.6, 0));
                     pearl.getPersistentDataContainer().set(pearlKey, PersistentDataType.STRING, owner);
+                    if (isCommander) pearl.getPersistentDataContainer().set(commanderKey, PersistentDataType.BYTE, (byte) 1);
                 });
                 w.playSound(from, Sound.ENTITY_ENDER_PEARL_THROW, 1.5f, 0.6f);
             }, delay);
@@ -197,6 +206,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         if (!(e.getEntity() instanceof EnderPearl pearl)) return;
         String o = pearl.getPersistentDataContainer().get(pearlKey, PersistentDataType.STRING);
         if (o == null) return;
+        boolean isCommander = pearl.getPersistentDataContainer().has(commanderKey, PersistentDataType.BYTE);
         Location l = pearl.getLocation();
         if (e.getHitBlock() != null) {
             Block b = e.getHitBlock().getRelative(e.getHitBlockFace() != null ? e.getHitBlockFace() : BlockFace.UP);
@@ -208,15 +218,47 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         w.spawnParticle(Particle.PORTAL, l.clone().add(0, 1, 0), 80, 0.3, 0.9, 0.3, 1.0);
         w.playSound(l, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 0.5f);
         Player owner = Bukkit.getPlayer(UUID.fromString(o));
-        if (owner != null) summonNullAt(owner, l);
+        if (owner == null) return;
+        if (isCommander) {
+            w.playSound(l, Sound.ITEM_MACE_SMASH_GROUND_HEAVY, 2f, 0.6f);
+            w.spawnParticle(Particle.EXPLOSION, l.clone().add(0, 0.5, 0), 3, 0.5, 0.2, 0.5, 0);
+            summonCommanderAt(owner, l);
+        } else {
+            summonNullAt(owner, l);
+        }
     }
 
-    /** Spawn one Null at a spot (respects the cap) and let it jump the closest other player. */
+    /** The legion's leader: name of only underscores, max netherite + max mace, tougher and bigger. */
+    Pair summonCommanderAt(Player owner, Location l) {
+        ConfigurationSection c = cfg().getConfigurationSection("commander");
+        String name = c != null ? c.getString("name", "__________") : "__________";
+        String tex = cfg().getString("skin-texture", "block/black_concrete");
+        var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
+        if (tex != null && !tex.isBlank())
+            profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
+        ItemStack mace = gear(Material.MACE, Enchantment.DENSITY, 5, Enchantment.BREACH, 4, Enchantment.WIND_BURST, 3,
+                Enchantment.FIRE_ASPECT, 2, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1);
+        Pair p = spawn(owner, l, profile.build(), name, null);
+        p.commander = true;
+        p.damage = c != null ? c.getDouble("damage", 24.0) : 24.0;
+        p.body.getEquipment().setItemInMainHand(mace);
+        try { p.body.getEquipment().setDropChance(EquipmentSlot.HAND, 0f); } catch (Throwable ignored) { }
+        p.body.customName(Component.text(name, NamedTextColor.GOLD, TextDecoration.BOLD));
+        double hp = c != null ? c.getDouble("health", 40.0) : 40.0;
+        var maxHp = p.body.getAttribute(Attribute.MAX_HEALTH);
+        if (maxHp != null) maxHp.setBaseValue(hp);
+        p.body.setHealth(hp);
+        var scale = p.body.getAttribute(Attribute.SCALE);
+        if (scale != null) scale.setBaseValue(c != null ? c.getDouble("size", 1.2) : 1.2);
+        return p;
+    }
+
+    /** Spawn one Null at a spot (respects the cap). Only jumps the closest player if attack-nearby-on-landing is on. */
     Pair summonNullAt(Player owner, Location l) {
         int cap = cfg().getInt("max-alive", 0);
         if (cap > 0 && count(owner.getUniqueId()) >= cap) return null;
         Pair pair = summon(owner, l);
-        if (!cfg().getBoolean("attack-nearby-on-landing", true)) return pair;
+        if (!cfg().getBoolean("attack-nearby-on-landing", false)) return pair;
         Player best = null;
         double bestD = 12 * 12;
         for (Player other : l.getWorld().getPlayers()) {
@@ -269,10 +311,8 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
     private static String randomName() {
         ThreadLocalRandom r = ThreadLocalRandom.current();
-        String letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        int len = 5 + r.nextInt(7);
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < len; i++) sb.append(letters.charAt(r.nextInt(letters.length())));
+        for (int i = 0; i < 10; i++) sb.append((char) ('0' + r.nextInt(10))); // 10 random digits
         return sb.toString();
     }
 
@@ -416,6 +456,12 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
                 target.damage(dmg, DamageSource.builder(DamageType.MOB_ATTACK)
                         .withCausingEntity(p.body).withDirectEntity(p.body).build());
                 target.setFireTicks(Math.max(target.getFireTicks(), 160)); // Fire Aspect II
+                if (p.commander) { // mace smash: boom + launch
+                    Location tl = target.getLocation();
+                    tl.getWorld().playSound(tl, Sound.ITEM_MACE_SMASH_GROUND_HEAVY, 1.5f, 1f);
+                    tl.getWorld().spawnParticle(Particle.EXPLOSION, tl.clone().add(0, 0.5, 0), 1);
+                    target.setVelocity(target.getVelocity().add(new Vector(0, 0.9, 0)));
+                }
             });
             return;
         }
@@ -444,6 +490,16 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
                 if (friendly(asBody, attacker)) { e.setCancelled(true); return; }
                 if (attacker instanceof LivingEntity le) asBody.brain.setTarget(le); // fight back
             }
+        }
+    }
+
+    /** Nulls never pick a fight on sight: they only go after whoever hits you, whoever you hit, or whoever hits them. */
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onTarget(EntityTargetEvent e) {
+        if (!byBrain.containsKey(e.getEntity().getUniqueId()) || e.getTarget() == null) return;
+        switch (e.getReason()) {
+            case OWNER_ATTACKED_TARGET, TARGET_ATTACKED_OWNER, TARGET_ATTACKED_ENTITY, CUSTOM -> { }
+            default -> e.setCancelled(true);
         }
     }
 
