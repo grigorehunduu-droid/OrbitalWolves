@@ -1402,7 +1402,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         }
         Material m = need(d);
         int cnt = d instanceof org.bukkit.block.data.type.Slab sl && sl.getType() == org.bukkit.block.data.type.Slab.Type.DOUBLE ? 2 : 1;
-        if (m != null && !take(j.owner, m, cnt)) {
+        if (m != null && !take(j.owner, m, cnt) && !free(j.owner)) {
             j.waiting.add(e);
             j.missing.merge(m, cnt, Integer::sum);
             return;
@@ -1425,6 +1425,9 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         try { item = d.getPlacementMaterial(); } catch (Throwable ex) { item = m; }
         return item == null || item.isAir() || !item.isItem() ? null : item;
     }
+
+    /** Free blocks on: a build takes what it can from the linked chests and makes the rest out of nothing. */
+    private boolean free(UUID owner) { return c().getBoolean("free-blocks." + owner, false); }
 
     private int have(UUID owner, Material m) {
         int n = 0;
@@ -1466,6 +1469,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     /** Every 5 seconds while a build waits: craft what we can, then send gatherers for the rest. */
     private void needMatsTick(Job j) {
         UUID o = j.owner;
+        if (free(o)) { resume(j, "Free blocks are on - finishing the build."); return; }
         Set<Material> vis = new HashSet<>();
         for (var e : new ArrayList<>(j.missing.entrySet())) make(o, e.getKey(), e.getValue(), 0, vis);
         boolean all = true, any = false;
@@ -2014,6 +2018,16 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 } catch (Exception ex) { p.sendMessage("§cUse: /worker build move <x> <y> <z>  (example: /worker build move 0 -1 0)"); }
             }
             case "cancel" -> { previews.remove(me); p.sendMessage("§7Build preview removed."); }
+            case "free", "spawn" -> {
+                if (!p.hasPermission("orbitalwolves.nullrod")) { p.sendMessage("§cOnly the owner can do that."); return; }
+                boolean on = a.length > 2 ? a[2].equalsIgnoreCase("on") || a[2].equalsIgnoreCase("true") : !free(me);
+                c().set("free-blocks." + me, on);
+                plugin.saveConfig();
+                p.sendMessage(on ? "§bFree blocks §aON§b: your builders take what they can from the linked chests and make the rest out of nothing."
+                        : "§bFree blocks §cOFF§b: builders use only blocks from your linked chests again.");
+                Job j = jobs.get(me);
+                if (on && j != null && j.kind == Kind.BUILD && j.needMats) resume(j, "Free blocks are on - finishing the build.");
+            }
             case "materials" -> {
                 Schematics.Plan pl = v != null ? v.plan : (jobs.get(me) != null && jobs.get(me).plan != null ? jobs.get(me).plan : null);
                 if (pl == null) { p.sendMessage("§cLoad a build first."); return; }
@@ -2159,7 +2173,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             case CHOP -> j.broken + " logs chopped";
             case FARM -> j.broken + " crops harvested";
             case COLLECT -> j.broken + " item stacks collected";
-            case BUILD -> j.plan.name + " - " + (j.needMats && j.gathering ? "GATHERING: " + list(j.raw)
+            case BUILD -> j.plan.name + (free(j.owner) ? " [free blocks]" : "") + " - " + (j.needMats && j.gathering ? "GATHERING: " + list(j.raw)
                     : j.needMats ? "WAITING FOR MATERIALS (/worker build materials)"
                     : j.phase == 0 ? "clearing " + (j.ord * 100L / Math.max(1, j.order.length)) + "%"
                     : "building " + (j.ord * 100L / Math.max(1, j.order.length)) + "%, " + j.placed + " placed");
@@ -2345,6 +2359,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         s.sendMessage("§b/worker farm [radius] §7- harvest + replant crops, forever");
         s.sendMessage("§b/worker collect [radius] §7- pick up dropped items, forever");
         s.sendMessage("§b/worker build litematica §7- build your Litematica ghost, exactly where it is");
+        if (s.hasPermission("orbitalwolves.nullrod")) s.sendMessage("§b/worker build free [on|off] §7- builders make missing blocks out of nothing");
         s.sendMessage("§b/worker build <file> §7- build a .litematic/.schem/.nbt in front of you (§b/worker build list§7)");
         s.sendMessage("§b/worker chest §7- link/unlink the chest you look at (loot goes there)");
         s.sendMessage("§b/worker trash <item> §7- throw that item away instead of storing it");
@@ -2378,7 +2393,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             case "chop", "farm", "collect" -> out.addAll(List.of("8", "16", "24", "32", "48"));
             case "rod" -> { out.addAll(sizes().keySet()); out.add("all"); }
             case "build" -> {
-                out.addAll(List.of("litematica", "list", "confirm", "rotate", "move", "materials", "cancel"));
+                out.addAll(List.of("litematica", "list", "confirm", "rotate", "move", "materials", "cancel", "free"));
                 for (File f : files().values()) { String n = f.getName(); out.add(n.substring(0, n.lastIndexOf('.'))); }
             }
             case "trash" -> out.addAll(List.of("cobblestone", "cobbled_deepslate", "dirt", "gravel", "netherrack", "tuff", "diorite", "andesite", "granite"));
