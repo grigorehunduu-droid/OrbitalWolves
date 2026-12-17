@@ -27,7 +27,14 @@ commands:
     usage: /chunkload add <name> [radius] | remove [name] | list
     aliases: [cload]
     permission: orbitalwolves.weapons
+  royalguard:
+    description: Give the king's Royal Guard Rod
+    usage: /royalguard give [player] | kings
+    permission: orbitalwolves.weapons
 permissions:
+  orbitalwolves.royalguard.receive:
+    description: Kings automatically get the Royal Guard Rod (once)
+    default: false
   orbitalwolves.weapons:
     default: op
   orbitalwolves.trap:

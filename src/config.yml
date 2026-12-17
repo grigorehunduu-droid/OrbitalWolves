@@ -89,3 +89,20 @@ weapons:
     damage: 3.0
   batbomb:
     bats: 50
+
+# Royal Guard Rod: the king's version of the Null Rod. Kings (orbitalwolves.royalguard.receive) get it once, automatically.
+# Guards look like normal players (normal skins, real-looking names, "Royal Guard" under the name),
+# wear max netherite, and protect the king like tamed wolves. They never attack on sight.
+royal-guard:
+  count: 4                # guards per use
+  max-alive: 10           # most guards (captain included) one king can have at once
+  cooldown-seconds: 30
+  drop-gear: false        # false = guards drop nothing, so nobody can farm free netherite from them
+  skin-texture: ''        # empty = normal player skins
+  captain:
+    enabled: true         # +1 Captain with a max mace each time
+    damage: 24.0
+    health: 40.0
+    size: 1.0
+    trim-material: gold
+    trim-pattern: flow

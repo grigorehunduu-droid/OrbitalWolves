@@ -43,6 +43,28 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         if (sw != null) { sw.setExecutor(weapons); sw.setTabCompleter(weapons); }
         var fd = getCommand("filldispensers");
         if (fd != null) fd.setExecutor(new DispenserFill(this));
+        var rgc = getCommand("royalguard");
+        if (rgc != null) rgc.setExecutor((s, c, l, a) -> {
+            String sub = a.length > 0 ? a[0].toLowerCase() : "";
+            if (sub.equals("give")) {
+                org.bukkit.entity.Player t = a.length > 1 ? getServer().getPlayerExact(a[1]) : (s instanceof org.bukkit.entity.Player p ? p : null);
+                if (t == null) { s.sendMessage("§cPlayer not found (must be online)."); return true; }
+                t.getInventory().addItem(nullRod.royalRod());
+                s.sendMessage("§6Gave a Royal Guard Rod to " + t.getName() + ".");
+                return true;
+            }
+            if (sub.equals("kings")) {
+                int n = 0;
+                for (org.bukkit.entity.Player p : getServer().getOnlinePlayers()) {
+                    if (p.hasPermission("orbitalwolves.royalguard.receive")) { nullRod.giveToKing(p); n++; }
+                }
+                s.sendMessage("§6Checked " + n + " online king(s). Kings get the rod once; offline kings get it when they join.");
+                return true;
+            }
+            s.sendMessage("§6/royalguard give [player] §7- give a Royal Guard Rod");
+            s.sendMessage("§6/royalguard kings §7- give it to online kings who don't have it yet");
+            return true;
+        });
         ChunkLoader loader = new ChunkLoader(this, trap);
         var cl = getCommand("chunkload");
         if (cl != null) { cl.setExecutor(loader); cl.setTabCompleter(loader); }

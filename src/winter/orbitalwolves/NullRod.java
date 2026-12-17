@@ -50,6 +50,7 @@ import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.EntityTargetEvent;
 import org.bukkit.event.player.PlayerFishEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.EntityEquipment;
@@ -78,13 +79,14 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         final Wolf brain; final Mannequin body; final UUID owner;
         boolean dropGear = true;   // mirrors never drop (their gear is a copy)
         boolean commander = false; // the mace-wielding leader of a legion
+        boolean royal = false;     // a Royal Guard (king's rod) instead of a Null
         double damage = -1;        // -1 = use config damage
         long expireAt = 0;         // 0 = stays until killed
         Pair(Wolf brain, Mannequin body, UUID owner) { this.brain = brain; this.body = body; this.owner = owner; }
     }
 
     private final OrbitalWolves plugin;
-    private final NamespacedKey rodKey, sizeKey, pearlKey, commanderKey;
+    private final NamespacedKey rodKey, sizeKey, pearlKey, commanderKey, royalKey, royalGivenKey;
     private final Map<UUID, Pair> byBrain = new HashMap<>();
     private final Map<UUID, Pair> byBody = new HashMap<>();
     private final Map<UUID, Long> cooldown = new HashMap<>();
@@ -95,12 +97,80 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         this.sizeKey = new NamespacedKey(plugin, "null_rod_size");
         this.pearlKey = new NamespacedKey(plugin, "null_pearl");
         this.commanderKey = new NamespacedKey(plugin, "null_commander");
+        this.royalKey = new NamespacedKey(plugin, "royal_guard");
+        this.royalGivenKey = new NamespacedKey(plugin, "royal_rod_given");
         Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 1L, 1L);
     }
 
     private ConfigurationSection cfg() {
         ConfigurationSection c = plugin.getConfig().getConfigurationSection("null-rod");
         return c != null ? c : plugin.getConfig().createSection("null-rod");
+    }
+
+    private ConfigurationSection rg() {
+        ConfigurationSection c = plugin.getConfig().getConfigurationSection("royal-guard");
+        return c != null ? c : plugin.getConfig().createSection("royal-guard");
+    }
+
+    // ---------------------------------------------------------------- the king's Royal Guard Rod
+
+    ItemStack royalRod() {
+        int n = rg().getInt("count", 4);
+        ItemStack it = new ItemStack(Material.FISHING_ROD);
+        ItemMeta m = it.getItemMeta();
+        m.displayName(Component.text("Royal Guard Rod", NamedTextColor.GOLD, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+        m.lore(List.of(
+                Component.text("Right-click: call " + n + " Royal Guards", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("+1 Captain with a mace.", NamedTextColor.GOLD).decoration(TextDecoration.ITALIC, false),
+                Component.text("They protect the king: they attack", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("whoever hits you and whoever you hit.", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("Sneak + right-click: dismiss them", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false)));
+        m.setEnchantmentGlintOverride(true);
+        m.setUnbreakable(true);
+        m.getPersistentDataContainer().set(royalKey, PersistentDataType.BYTE, (byte) 1);
+        it.setItemMeta(m);
+        return it;
+    }
+
+    private boolean isRoyalRod(ItemStack it) {
+        return it != null && it.hasItemMeta() && it.getItemMeta().getPersistentDataContainer().has(royalKey, PersistentDataType.BYTE);
+    }
+
+    /** Kings get the rod once, the first time they are online as king. */
+    void giveToKing(Player p) {
+        if (!p.hasPermission("orbitalwolves.royalguard.receive")) return;
+        if (p.getPersistentDataContainer().has(royalGivenKey, PersistentDataType.BYTE)) return;
+        for (ItemStack left : p.getInventory().addItem(royalRod()).values()) p.getWorld().dropItemNaturally(p.getLocation(), left);
+        p.getPersistentDataContainer().set(royalGivenKey, PersistentDataType.BYTE, (byte) 1);
+        p.sendMessage(Component.text("👑 As king, you received the Royal Guard Rod!", NamedTextColor.GOLD));
+        p.playSound(p.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1f, 1f);
+        plugin.getLogger().info("Gave the Royal Guard Rod to king " + p.getName());
+    }
+
+    @EventHandler
+    public void onJoin(PlayerJoinEvent e) {
+        Player p = e.getPlayer();
+        Bukkit.getScheduler().runTaskLater(plugin, () -> { if (p.isOnline()) giveToKing(p); }, 60L);
+    }
+
+    /** Real-looking usernames for the guards. */
+    private static String playerName() {
+        ThreadLocalRandom r = ThreadLocalRandom.current();
+        String[] a = {"Shadow", "Pixel", "Frost", "Dark", "Iron", "Silent", "Lucky", "Crazy", "Epic", "Night", "Storm", "Blaze",
+                "Swift", "Golden", "Red", "Blue", "Mega", "Ultra", "Toxic", "Cool", "Snow", "Ghost", "Fire", "Ender", "Super", "Royal"};
+        String[] b = {"Wolf", "Knight", "Gamer", "Fox", "Dragon", "Ninja", "Steve", "Miner", "Hunter", "Craft", "Blade", "Tiger",
+                "Bear", "Hawk", "King", "Builder", "Archer", "Warrior", "Slayer", "Panda", "Creeper", "Viper", "Raven", "Boss"};
+        String[] solo = {"Andrei", "Mihai", "Alex", "Vlad", "Ionut", "Darius", "Matei", "Luca", "Radu", "Stefan", "Bogdan", "Tudor",
+                "Cristi", "Denis", "Sebi", "David", "Rares", "Edi", "Nico", "Sami"};
+        String n = switch (r.nextInt(6)) {
+            case 0 -> a[r.nextInt(a.length)] + b[r.nextInt(b.length)];
+            case 1 -> a[r.nextInt(a.length)] + b[r.nextInt(b.length)] + (r.nextInt(90) + 10);
+            case 2 -> a[r.nextInt(a.length)] + "_" + b[r.nextInt(b.length)];
+            case 3 -> solo[r.nextInt(solo.length)] + (r.nextBoolean() ? "_" : "") + (2005 + r.nextInt(16));
+            case 4 -> "xX" + b[r.nextInt(b.length)] + "Xx";
+            default -> solo[r.nextInt(solo.length)] + b[r.nextInt(b.length)] + r.nextInt(10);
+        };
+        return n.length() > 16 ? n.substring(0, 16) : n;
     }
 
     // ---------------------------------------------------------------- the rod
@@ -146,30 +216,38 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         if (e.getHand() != EquipmentSlot.HAND) return;
         if (e.getAction() != Action.RIGHT_CLICK_AIR && e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
         Player p = e.getPlayer();
-        if (!isRod(p.getInventory().getItemInMainHand())) return;
+        ItemStack held = p.getInventory().getItemInMainHand();
+        boolean royal = isRoyalRod(held);
+        if (!royal && !isRod(held)) return;
         e.setCancelled(true); // no fishing bobber
+        String what = royal ? "Royal Guard" : "Null";
         if (p.isSneaking()) {
-            int n = dismiss(p.getUniqueId());
-            p.sendActionBar(Component.text("Sent away " + n + " fake player(s).", NamedTextColor.LIGHT_PURPLE));
+            int n = dismiss(p.getUniqueId(), royal);
+            p.sendActionBar(Component.text("Sent away " + n + " " + what + "(s).", royal ? NamedTextColor.GOLD : NamedTextColor.LIGHT_PURPLE));
             return;
         }
         long now = System.currentTimeMillis();
-        long wait = cooldown.getOrDefault(p.getUniqueId(), 0L) - now;
+        UUID cdKey = royal ? new UUID(p.getUniqueId().getMostSignificantBits(), ~p.getUniqueId().getLeastSignificantBits()) : p.getUniqueId();
+        long wait = cooldown.getOrDefault(cdKey, 0L) - now;
         if (wait > 0) {
-            p.sendActionBar(Component.text("Null Rod recharging: " + (wait / 1000 + 1) + "s", NamedTextColor.RED));
+            p.sendActionBar(Component.text(what + " Rod recharging: " + (wait / 1000 + 1) + "s", NamedTextColor.RED));
             return;
         }
-        String size = p.getInventory().getItemInMainHand().getItemMeta().getPersistentDataContainer()
-                .getOrDefault(sizeKey, PersistentDataType.STRING, "small");
-        int alive = count(p.getUniqueId());
-        int cap = cfg().getInt("max-alive", 0);
+        int alive = count(p.getUniqueId(), royal);
+        int cap = royal ? rg().getInt("max-alive", 10) : cfg().getInt("max-alive", 0);
         int room = cap <= 0 ? Integer.MAX_VALUE : Math.max(0, cap - alive);
-        int n = Math.min(room, sizes().getOrDefault(size, 3));
+        int want;
+        if (royal) want = rg().getInt("count", 4);
+        else want = sizes().getOrDefault(held.getItemMeta().getPersistentDataContainer()
+                .getOrDefault(sizeKey, PersistentDataType.STRING, "small"), 3);
+        boolean withCommander = royal ? rg().getBoolean("captain.enabled", true) : cfg().getBoolean("commander.enabled", true);
+        int n = Math.min(room, want);
         if (n == 0) {
-            p.sendActionBar(Component.text("You already have the max Nulls.", NamedTextColor.RED));
+            p.sendActionBar(Component.text("You already have the max " + what + "s.", NamedTextColor.RED));
             return;
         }
-        cooldown.put(p.getUniqueId(), now + cfg().getInt("cooldown-seconds", 5) * 1000L);
+        if (royal && withCommander && n + 1 > room) withCommander = false; // captain counts toward the guard limit too
+        cooldown.put(cdKey, now + (royal ? rg().getInt("cooldown-seconds", 30) : cfg().getInt("cooldown-seconds", 5)) * 1000L);
 
         // Aim like the other orbital rods: the block you look at, up to target-range away.
         Block tb = p.getTargetBlockExact(cfg().getInt("target-range", 300), FluidCollisionMode.NEVER);
@@ -183,15 +261,16 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         for (double y = center.getY(); y < top; y += 1.5)
             w.spawnParticle(Particle.REVERSE_PORTAL, center.getX(), y, center.getZ(), 4, 0.1, 0.1, 0.1, 0.01);
         w.playSound(center, Sound.BLOCK_BEACON_ACTIVATE, 2f, 0.5f);
-        p.sendActionBar(Component.text("Null strike incoming: " + n + " pearl(s)", NamedTextColor.LIGHT_PURPLE));
+        p.sendActionBar(royal ? Component.text("The Royal Guard is coming: " + n + " guard(s)", NamedTextColor.GOLD)
+                : Component.text("Null strike incoming: " + n + " pearl(s)", NamedTextColor.LIGHT_PURPLE));
 
         String owner = p.getUniqueId().toString();
-        // Every legion gets one extra pearl: it lands first and becomes the mace Commander.
-        boolean withCommander = cfg().getBoolean("commander.enabled", true);
+        // Every legion gets one extra pearl: it lands first and becomes the mace Commander (Captain for guards).
         int total = n + (withCommander ? 1 : 0);
+        final boolean royalF = royal, cmdF = withCommander;
         for (int i = 0; i < total; i++) {
             long delay = warn + i * 2L;
-            boolean isCommander = withCommander && i == 0;
+            boolean isCommander = cmdF && i == 0;
             Bukkit.getScheduler().runTaskLater(plugin, () -> {
                 ThreadLocalRandom r = ThreadLocalRandom.current();
                 double ang = r.nextDouble(Math.PI * 2), dist = Math.sqrt(r.nextDouble()) * spread;
@@ -200,6 +279,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
                     pearl.setVelocity(new Vector(0, -1.6, 0));
                     pearl.getPersistentDataContainer().set(pearlKey, PersistentDataType.STRING, owner);
                     if (isCommander) pearl.getPersistentDataContainer().set(commanderKey, PersistentDataType.BYTE, (byte) 1);
+                    if (royalF) pearl.getPersistentDataContainer().set(royalKey, PersistentDataType.BYTE, (byte) 1);
                 });
                 w.playSound(from, Sound.ENTITY_ENDER_PEARL_THROW, 1.5f, 0.6f);
             }, delay);
@@ -213,6 +293,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         String o = pearl.getPersistentDataContainer().get(pearlKey, PersistentDataType.STRING);
         if (o == null) return;
         boolean isCommander = pearl.getPersistentDataContainer().has(commanderKey, PersistentDataType.BYTE);
+        boolean royal = pearl.getPersistentDataContainer().has(royalKey, PersistentDataType.BYTE);
         Location l = pearl.getLocation();
         if (e.getHitBlock() != null) {
             Block b = e.getHitBlock().getRelative(e.getHitBlockFace() != null ? e.getHitBlockFace() : BlockFace.UP);
@@ -228,17 +309,19 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         if (isCommander) {
             w.playSound(l, Sound.ITEM_MACE_SMASH_GROUND_HEAVY, 2f, 0.6f);
             w.spawnParticle(Particle.EXPLOSION, l.clone().add(0, 0.5, 0), 3, 0.5, 0.2, 0.5, 0);
-            summonCommanderAt(owner, l);
+            summonCommanderAt(owner, l, royal);
         } else {
-            summonNullAt(owner, l);
+            summonNullAt(owner, l, royal);
         }
     }
 
-    /** The legion's leader: name of only underscores, max netherite + max mace, tougher and bigger. */
-    Pair summonCommanderAt(Player owner, Location l) {
-        ConfigurationSection c = cfg().getConfigurationSection("commander");
-        String name = c != null ? c.getString("name", "__________") : "__________";
-        String tex = cfg().getString("skin-texture", "block/black_concrete");
+    Pair summonCommanderAt(Player owner, Location l) { return summonCommanderAt(owner, l, false); }
+
+    /** The legion's leader: max netherite + max mace, tougher. Nulls: underscore name. Royal Guards: a Captain with a normal name. */
+    Pair summonCommanderAt(Player owner, Location l, boolean royal) {
+        ConfigurationSection c = royal ? rg().getConfigurationSection("captain") : cfg().getConfigurationSection("commander");
+        String name = royal ? playerName() : (c != null ? c.getString("name", "__________") : "__________");
+        String tex = royal ? "" : cfg().getString("skin-texture", "block/black_concrete");
         var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
         if (tex != null && !tex.isBlank())
             profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
@@ -246,10 +329,11 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
                 Enchantment.FIRE_ASPECT, 2, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1);
         Pair p = spawn(owner, l, profile.build(), name, null);
         p.commander = true;
+        if (royal) makeRoyal(p, "Royal Guard Captain");
         p.damage = c != null ? c.getDouble("damage", 24.0) : 24.0;
         p.body.getEquipment().setItemInMainHand(mace);
         try { p.body.getEquipment().setDropChance(EquipmentSlot.HAND, 0f); } catch (Throwable ignored) { }
-        p.body.customName(Component.text(name, NamedTextColor.GOLD, TextDecoration.BOLD));
+        p.body.customName(royal ? Component.text(name) : Component.text(name, NamedTextColor.GOLD, TextDecoration.BOLD));
         double hp = c != null ? c.getDouble("health", 40.0) : 40.0;
         var maxHp = p.body.getAttribute(Attribute.MAX_HEALTH);
         if (maxHp != null) maxHp.setBaseValue(hp);
@@ -257,7 +341,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         var scale = p.body.getAttribute(Attribute.SCALE);
         if (scale != null) scale.setBaseValue(c != null ? c.getDouble("size", 1.0) : 1.0);
         // Full armor trims (default: quartz flow) on all four pieces.
-        String tm = c != null ? c.getString("trim-material", "quartz") : "quartz";
+        String tm = c != null ? c.getString("trim-material", royal ? "gold" : "quartz") : (royal ? "gold" : "quartz");
         String tp = c != null ? c.getString("trim-pattern", "flow") : "flow";
         TrimMaterial mat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_MATERIAL).get(NamespacedKey.minecraft(tm));
         TrimPattern pat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_PATTERN).get(NamespacedKey.minecraft(tp));
@@ -278,11 +362,21 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         return it;
     }
 
-    /** Spawn one Null at a spot (respects the cap). Only jumps the closest player if attack-nearby-on-landing is on. */
-    Pair summonNullAt(Player owner, Location l) {
-        int cap = cfg().getInt("max-alive", 0);
-        if (cap > 0 && count(owner.getUniqueId()) >= cap) return null;
-        Pair pair = summon(owner, l);
+    /** Royal look: description line under the name, gear never drops (unless config says so). */
+    private void makeRoyal(Pair p, String title) {
+        p.royal = true;
+        p.dropGear = rg().getBoolean("drop-gear", false);
+        try { p.body.setDescription(Component.text(title, NamedTextColor.GOLD)); } catch (Throwable ignored) { }
+    }
+
+    Pair summonNullAt(Player owner, Location l) { return summonNullAt(owner, l, false); }
+
+    /** Spawn one Null / Royal Guard at a spot (respects the cap). Only jumps the closest player if attack-nearby-on-landing is on. */
+    Pair summonNullAt(Player owner, Location l, boolean royal) {
+        int cap = royal ? rg().getInt("max-alive", 10) : cfg().getInt("max-alive", 0);
+        if (cap > 0 && count(owner.getUniqueId(), royal) >= cap) return null;
+        Pair pair = summon(owner, l, royal);
+        if (royal) return pair;
         if (!cfg().getBoolean("attack-nearby-on-landing", false)) return pair;
         Player best = null;
         double bestD = 12 * 12;
@@ -329,7 +423,8 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
     @EventHandler(ignoreCancelled = true)
     public void onFish(PlayerFishEvent e) {
-        if (isRod(e.getPlayer().getInventory().getItemInMainHand())) e.setCancelled(true);
+        ItemStack h = e.getPlayer().getInventory().getItemInMainHand();
+        if (isRod(h) || isRoyalRod(h)) e.setCancelled(true);
     }
 
     // ---------------------------------------------------------------- summoning
@@ -348,14 +443,17 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         return it;
     }
 
-    private Pair summon(Player owner, Location l) {
-        String name = randomName();
+    private Pair summon(Player owner, Location l, boolean royal) {
+        String name = royal ? playerName() : randomName();
         // Skin: any texture from the game itself, e.g. block/black_concrete = fully black. Empty = normal skin.
-        String tex = cfg().getString("skin-texture", "block/black_concrete");
+        // Royal Guards keep a normal player skin (picked from the default skins by their random UUID).
+        String tex = royal ? rg().getString("skin-texture", "") : cfg().getString("skin-texture", "block/black_concrete");
         var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
         if (tex != null && !tex.isBlank())
             profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
-        return spawn(owner, l, profile.build(), name, null);
+        Pair p = spawn(owner, l, profile.build(), name, null);
+        if (royal) makeRoyal(p, "Royal Guard");
+        return p;
     }
 
     /** gear = helmet, chest, legs, boots, hand (null = full max netherite). */
@@ -416,10 +514,20 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         return n;
     }
 
-    int dismiss(UUID owner) {
+    private int count(UUID owner, boolean royal) {
+        int n = 0;
+        for (Pair p : byBrain.values()) if (p.owner.equals(owner) && p.royal == royal) n++;
+        return n;
+    }
+
+    int dismiss(UUID owner) { return dismiss(owner, null); }
+
+    /** royal: true = only Royal Guards, false = only Nulls, null = all. */
+    int dismiss(UUID owner, Boolean royal) {
         int n = 0;
         for (Pair p : new ArrayList<>(byBrain.values())) {
             if (owner != null && !p.owner.equals(owner)) continue;
+            if (royal != null && p.royal != royal) continue;
             p.body.getWorld().spawnParticle(Particle.PORTAL, p.body.getLocation().add(0, 1, 0), 40, 0.3, 0.8, 0.3, 0.5);
             remove(p);
             n++;
