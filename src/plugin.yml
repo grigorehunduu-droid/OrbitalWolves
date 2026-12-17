@@ -46,6 +46,11 @@ commands:
     usage: /wraith kill <player>
     aliases: [wraiths, wr]
     permission: orbitalwolves.nullrod
+  realmguard:
+    description: NULL guards that patrol a kingdom/city/region and kill its enemies (wars)
+    usage: /realmguard <realm> <count> | list | remove <realm>
+    aliases: [rguard, realmguards]
+    permission: orbitalwolves.realmguard
   nassassin:
     description: Null Assassin pack (give, kill <player>, status, stop)
     usage: /nassassin kill <player>
@@ -63,4 +68,6 @@ permissions:
   orbitalwolves.trap:
     default: op
   orbitalwolves.nullrod:
+    default: op
+  orbitalwolves.realmguard:
     default: op

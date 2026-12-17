@@ -56,6 +56,7 @@ final class ChunkLoader implements CommandExecutor, TabCompleter {
 
     /** True if a /chunkload area or the pearl trap needs this chunk (so other code must not drop its ticket). */
     static boolean kept(OrbitalWolves plugin, World w, int x, int z) {
+        if (RealmGuards.keeps(w, x, z)) return true; // a guarded realm
         for (String s : plugin.getConfig().getStringList("chunk-loaders")) {
             Spot sp = Spot.parse(s);
             if (sp != null && sp.contains(w.getName(), x, z)) return true;

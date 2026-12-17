@@ -74,7 +74,9 @@ final class SquadAI implements Listener {
     static final class S {
         Role role;
         int idx;
-        boolean bodyguard, critPending, retreating, leaping, wasAir;
+        boolean bodyguard, critPending, retreating, leaping, wasAir, elite, windJump, windAir;
+        int windCd = 40, windJumpCd = 60;
+        ItemStack mace;
         int hitCd, critT, waitHit, wtap, gappleCd, pearlCd = 60, shootCd, healCd, leapCd = 80, workCd, stuck, strafeDir = 1, strafeT;
         long retreatUntil, shieldDownUntil;
         double lastD = 999;
@@ -111,7 +113,23 @@ final class SquadAI implements Listener {
 
     private static ThreadLocalRandom R() { return ThreadLocalRandom.current(); }
 
-    private static String key(NullRod.Pair p) { return p.owner + (p.royal ? ":r" : ":n"); }
+    private static String key(NullRod.Pair p) { return p.realm != null ? p.owner + ":g:" + p.realm : p.owner + (p.royal ? ":r" : ":n"); }
+
+    /** The job shown under the name (Shield, Archer, Medic, Elite...) or null. */
+    String job(NullRod.Pair p) {
+        S s = all.get(p);
+        if (s == null) return null;
+        if (s.elite) return "Elite";
+        return switch (s.role) { case SHIELD -> "Shield"; case ARCHER -> "Archer"; case MEDIC -> "Medic"; default -> null; };
+    }
+
+    /** Totem of NULL right-click: follow -> guard -> stay. */
+    void cycleOrder(Player o) {
+        Army a = armies.computeIfAbsent(o.getUniqueId() + ":n", x -> new Army());
+        a.order = switch (a.order) { case FOLLOW -> Order.GUARD; case GUARD -> Order.STAY; case STAY -> Order.FOLLOW; };
+        if (a.order == Order.STAY) a.post = o.getLocation().clone();
+        o.sendActionBar(Component.text("NULL: " + orderText(a.order), NamedTextColor.DARK_PURPLE));
+    }
 
     private Army army(NullRod.Pair p) { return armies.computeIfAbsent(key(p), k -> new Army()); }
 
@@ -147,6 +165,12 @@ final class SquadAI implements Listener {
             }
         }
         if (p.royal && !p.commander && (s.role == Role.SWORD || s.role == Role.SHIELD) && guards < cfg().getInt("bodyguards", 3)) s.bodyguard = true;
+        // Elite Nulls: wind charges + a mace for wind-jump smashes
+        if (!p.royal && !p.commander && s.role == Role.SWORD && R().nextDouble() < cfg().getDouble("elite-chance", 0.15)) {
+            s.elite = true;
+            p.elite = true;
+            s.mace = gear(Material.MACE, Enchantment.DENSITY, 5, Enchantment.BREACH, 4, Enchantment.WIND_BURST, 3, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1);
+        }
         var eq = p.body.getEquipment();
         s.sword = eq.getItemInMainHand() == null ? null : eq.getItemInMainHand().clone();
         switch (s.role) {
@@ -164,14 +188,14 @@ final class SquadAI implements Listener {
         }
         try { eq.setDropChance(EquipmentSlot.OFF_HAND, 0f); } catch (Throwable ignored) { }
         try {
-            String job = switch (s.role) {
+            String job = s.elite ? "Elite" : switch (s.role) {
                 case SWORD -> s.bodyguard ? "Bodyguard" : null;
                 case SHIELD -> s.bodyguard ? "Bodyguard" : "Shield";
                 case ARCHER -> "Archer";
                 case MEDIC -> "Medic";
                 case COMMANDER -> null;
             };
-            if (job != null && !p.royal) p.body.setDescription(Component.text(job, NamedTextColor.GRAY));
+            if (job != null && !p.royal) p.body.setDescription(Component.text(job, s.elite ? NamedTextColor.DARK_PURPLE : NamedTextColor.GRAY));
             else if (job != null) p.body.setDescription(Component.text("Royal " + job, NamedTextColor.GOLD));
         } catch (Throwable ignored) { }
         s.leapCd = 40 + R().nextInt(60);
@@ -216,6 +240,8 @@ final class SquadAI implements Listener {
             if (s.healCd > 0) s.healCd--;
             if (s.leapCd > 0) s.leapCd--;
             if (s.workCd > 0) s.workCd--;
+            if (s.windCd > 0) s.windCd--;
+            if (s.windJumpCd > 0) s.windJumpCd--;
             Army a = army(p);
             if (a.focus != null && (!a.focus.isValid() || a.focus.isDead() || now > a.focusUntil)) a.focus = null;
             // backup Nulls leave when the Worker's attacker is dead or gone
@@ -242,13 +268,23 @@ final class SquadAI implements Listener {
 
     private boolean valid(NullRod.Pair p, Entity e, double range) {
         if (!(e instanceof LivingEntity t) || !t.isValid() || t.isDead() || !t.getWorld().equals(p.body.getWorld())) return false;
-        if (rod.isFriendly(p.owner, t)) return false;
+        if (p.realm != null && rod.guards != null) { if (!rod.guards.validTarget(p, t)) return false; } // guards: enemies of their realm only
+        else if (rod.friendlyTo(p, t)) return false;
         if (t instanceof Player pl && (pl.getGameMode() == GameMode.CREATIVE || pl.getGameMode() == GameMode.SPECTATOR)) return false;
         return range <= 0 || t.getLocation().distanceSquared(p.body.getLocation()) < range * range;
     }
 
     private LivingEntity target(NullRod.Pair p, S s, Army a, Player owner) {
         LivingEntity t = valid(p, p.brain.getTarget(), 96) ? (LivingEntity) p.brain.getTarget() : null;
+        if (p.realm != null) { // Realm Guard: whoever is at war with the realm (or hostile) inside it
+            if (t == null && (ticks + s.idx) % 10 == 0 && rod.guards != null) {
+                t = rod.guards.findEnemy(p);
+                if (t == null) t = callForHelp(p);
+            }
+            if (t != null && p.brain.getTarget() != t) p.brain.setTarget(t);
+            if (t == null && p.brain.getTarget() != null && !valid(p, p.brain.getTarget(), 96)) p.brain.setTarget(null);
+            return t;
+        }
         if (a.focus != null && valid(p, a.focus, 0)) t = a.focus;                          // your order comes first
         if (t == null && (ticks + s.idx) % 10 == 0) {
             LivingEntity g = rod.supremeAI.generalTarget(p.owner);                       // the general's target
@@ -277,6 +313,7 @@ final class SquadAI implements Listener {
         double bd = r * r;
         for (NullRod.Pair o : all.keySet()) {
             if (o == p || !o.owner.equals(p.owner) || !o.body.getWorld().equals(p.body.getWorld())) continue;
+            if ((o.realm == null) != (p.realm == null)) continue; // guards help guards, your army helps your army
             double d = o.body.getLocation().distanceSquared(p.body.getLocation());
             if (d >= bd) continue;
             Entity t = o.brain.getTarget();
@@ -291,6 +328,18 @@ final class SquadAI implements Listener {
         p.manual = true;
         s.retreating = false;
         if (s.role == Role.ARCHER || s.role == Role.SWORD || s.role == Role.SHIELD) hold(p, s.role == Role.ARCHER ? s.bow : s.sword);
+        if (p.realm != null) { // Realm Guard: patrol, owner or not
+            Location slot = rod.guards == null ? null : rod.guards.patrolSlot(p, row);
+            if (slot == null || !slot.getWorld().equals(p.body.getWorld())) { if (physics()) rod.legs.brake(p); return; }
+            Vector face = slot.getDirection().setY(0);
+            if (face.lengthSquared() < 0.01) face = new Vector(0, 0, 1);
+            if (physics()) {
+                double d = slot.distance(p.body.getLocation());
+                boolean lead = rod.guards.isLeader(p, row);
+                if (rod.legs.walkTo(p, slot, lead ? 1.5 : 0.6, rod.legs.speed(p, !lead && d > 4))) Legs.face(p, face);
+            } else walk(p, s, slot, face, 0.3);
+            return;
+        }
         Location base;
         Vector fwd;
         if (a.order == Order.STAY && a.post != null) {
@@ -419,6 +468,8 @@ final class SquadAI implements Listener {
             throwPearl(p, t);
         }
 
+        if (s.elite && elite(p, s, t, d, dy, dir)) return;
+
         switch (s.role) {
             case ARCHER -> { archer(p, s, t, d, dir); return; }
             case MEDIC -> { medic(p, s, t, d, dir, owner); return; }
@@ -466,7 +517,7 @@ final class SquadAI implements Listener {
         if (d < 8) {
             double ringR = cfg().getDouble("ring", 2.3) * (rod.supremeAI.divingOn(p.owner, t) ? 1.6 : 1.0);
             double ang;
-            if (s.role == Role.SHIELD && owner != null && owner.getWorld().equals(tl.getWorld()))
+            if (s.role == Role.SHIELD && p.realm == null && owner != null && owner.getWorld().equals(tl.getWorld()))
                 ang = Math.atan2(owner.getLocation().getZ() - tl.getZ(), owner.getLocation().getX() - tl.getX()) + ((s.idx % 3) - 1) * 0.6;
             else {
                 if (--s.strafeT <= 0) { s.strafeDir = -s.strafeDir; s.strafeT = 20 + R().nextInt(30); }
@@ -504,6 +555,46 @@ final class SquadAI implements Listener {
                 s.wtap = 4;
             }
         }
+    }
+
+    /** Elite Null: throws wind charges from range, wind-jumps up close and smashes down with a mace. true = handled this tick. */
+    private boolean elite(NullRod.Pair p, S s, LivingEntity t, double d, double dy, Vector dir) {
+        World w = p.body.getWorld();
+        if (s.windJump) { // in the air after a wind jump: mace out, smash on landing
+            p.manual = true;
+            hold(p, s.mace);
+            if (!grounded(p)) { s.windAir = true; Vector v = cvel(p); bvel(p, new Vector(v.getX() * 0.9 + dir.getX() * 0.04, v.getY(), v.getZ() * 0.9 + dir.getZ() * 0.04)); return true; }
+            if (s.windAir) {
+                p.body.setFallDistance(0);
+                if (d < 4) smash(p, t);
+            }
+            s.windJump = false; s.windAir = false;
+            hold(p, s.sword);
+            return false;
+        }
+        boolean limited = rod.survival == null || rod.survival.useLimited(p, "wind");
+        if (d < 4.5 && Math.abs(dy) < 2 && s.windJumpCd <= 0 && grounded(p) && limited) {
+            s.windJumpCd = cfg().getInt("elite-jump-cooldown-ticks", 120);
+            s.windJump = true; s.windAir = false;
+            bvel(p, dir.clone().multiply(0.25).setY(cfg().getDouble("elite-jump-power", 1.25)));
+            w.playSound(p.body.getLocation(), Sound.ENTITY_WIND_CHARGE_WIND_BURST, 1f, 1f);
+            w.spawnParticle(Particle.GUST_EMITTER_SMALL, p.body.getLocation(), 1);
+            p.body.swingOffHand();
+            return true;
+        }
+        if (d > 4 && d < 16 && s.windCd <= 0 && p.body.hasLineOfSight(t)) {
+            if (rod.survival != null && !rod.survival.useLimited(p, "wind")) return false;
+            s.windCd = cfg().getInt("elite-wind-cooldown-ticks", 70);
+            Location eye = p.body.getEyeLocation();
+            Vector aim = t.getLocation().add(0, 0.4, 0).toVector().subtract(eye.toVector()).normalize().multiply(1.5);
+            try {
+                org.bukkit.entity.WindCharge wc = p.body.launchProjectile(org.bukkit.entity.WindCharge.class, aim);
+                wc.setPersistent(false);
+            } catch (Throwable ignored) { }
+            w.playSound(eye, Sound.ENTITY_WIND_CHARGE_THROW, 1f, 1f);
+            p.body.swingOffHand();
+        }
+        return false;
     }
 
     private void hit(NullRod.Pair p, LivingEntity t) {
@@ -811,24 +902,25 @@ final class SquadAI implements Listener {
         // Your own soldiers' arrows never hurt you.
         if (e.getDamager() instanceof Projectile) {
             NullRod.Pair shooter = rod.pairOfBody(src.getUniqueId());
-            if (shooter != null && rod.isFriendly(shooter.owner, e.getEntity())) { e.setCancelled(true); return; }
+            if (shooter != null && rod.friendlyTo(shooter, e.getEntity())) { e.setCancelled(true); return; }
         }
 
         // Shield blockers block hits from the front (an axe knocks the shield down for 5 s).
         NullRod.Pair v = rod.pairOfBody(e.getEntity().getUniqueId());
         S vs = v == null ? null : all.get(v);
-        if (vs != null && vs.role == Role.SHIELD && !rod.isFriendly(v.owner, src)) {
+        if (vs != null && vs.role == Role.SHIELD && !rod.friendlyTo(v, src)) {
             long now = System.currentTimeMillis();
             Vector look = v.body.getLocation().getDirection().setY(0);
             Vector toA = src.getLocation().toVector().subtract(v.body.getLocation().toVector()).setY(0);
-            boolean front = look.lengthSquared() > 0.01 && toA.lengthSquared() > 0.01 && look.normalize().dot(toA.normalize()) > 0.2;
+            // the shield blocks everything except hits from straight behind (and axes)
+            boolean front = look.lengthSquared() < 0.01 || toA.lengthSquared() < 0.01 || look.normalize().dot(toA.normalize()) > cfg().getDouble("shield-cover", -0.5);
             if (front && now > vs.shieldDownUntil) {
                 boolean axe = !(e.getDamager() instanceof Projectile) && src instanceof LivingEntity la && la.getEquipment() != null
                         && la.getEquipment().getItemInMainHand().getType().name().endsWith("_AXE");
                 if (axe) {
                     vs.shieldDownUntil = now + 5000;
                     v.body.getWorld().playSound(v.body.getLocation(), Sound.ITEM_SHIELD_BREAK, 1f, 1f);
-                } else if (R().nextDouble() < cfg().getDouble("shield-block-chance", 0.75)) {
+                } else if (R().nextDouble() < cfg().getDouble("shield-block-chance", 1.0)) {
                     e.setCancelled(true);
                     v.body.getWorld().playSound(v.body.getLocation(), Sound.ITEM_SHIELD_BLOCK, 1f, 1f);
                     if (src instanceof LivingEntity la && !(src instanceof Player pl && pl.getGameMode() == GameMode.CREATIVE)) v.brain.setTarget(la);
@@ -877,11 +969,12 @@ final class SquadAI implements Listener {
         Player o = e.getPlayer();
         ItemStack h = o.getInventory().getItemInMainHand();
         boolean royal = rod.isRoyalRod(h);
-        if (!royal && !rod.isRod(h)) return;
+        boolean totem = rod.isTotem(h);
+        if (!royal && !totem && !rod.isRod(h)) return;
         if (e.getAction() == Action.LEFT_CLICK_BLOCK) e.setCancelled(true);
         String k = o.getUniqueId() + (royal ? ":r" : ":n");
         Army a = armies.computeIfAbsent(k, x -> new Army());
-        if (o.isSneaking()) {
+        if (o.isSneaking() && !totem) {
             a.order = switch (a.order) { case FOLLOW -> Order.GUARD; case GUARD -> Order.STAY; case STAY -> Order.FOLLOW; };
             if (a.order == Order.STAY) a.post = o.getLocation().clone();
             o.sendActionBar(Component.text((royal ? "Royal Guards: " : "Nulls: ") + orderText(a.order), royal ? NamedTextColor.GOLD : NamedTextColor.LIGHT_PURPLE));
@@ -904,7 +997,7 @@ final class SquadAI implements Listener {
         a.focusUntil = System.currentTimeMillis() + 5 * 60_000L;
         int n = 0;
         for (NullRod.Pair p : all.keySet())
-            if (p.owner.equals(o.getUniqueId()) && p.royal == royal && !all.get(p).bodyguard) { p.brain.setTarget(t); n++; }
+            if (p.owner.equals(o.getUniqueId()) && p.royal == royal && p.realm == null && !all.get(p).bodyguard) { p.brain.setTarget(t); n++; }
         o.sendActionBar(Component.text((royal ? "Royal Guards" : "Nulls") + " (" + n + ") attack: " + t.getName(), royal ? NamedTextColor.GOLD : NamedTextColor.LIGHT_PURPLE));
         t.getWorld().spawnParticle(Particle.ANGRY_VILLAGER, t.getLocation().add(0, t.getHeight() + 0.3, 0), 3, 0.2, 0.1, 0.2, 0);
     }
@@ -954,7 +1047,7 @@ final class SquadAI implements Listener {
     @EventHandler
     public void onSoldierDeath(EntityDeathEvent e) {
         NullRod.Pair p = rod.pairOfBody(e.getEntity().getUniqueId());
-        if (p == null || !p.commander || !all.containsKey(p) || p.backupFor != null) return;
+        if (p == null || !p.commander || !all.containsKey(p) || p.backupFor != null || p.realm != null) return;
         Army a = army(p);
         a.weakUntil = System.currentTimeMillis() + cfg().getInt("commander-death-weak-seconds", 10) * 1000L;
         Player o = Bukkit.getPlayer(p.owner);

@@ -76,7 +76,7 @@ import org.bukkit.potion.PotionEffectType;
 final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
     static final class Pair {
-        final Wolf brain; final Mannequin body; final UUID owner;
+        final Wolf brain; final Mannequin body; UUID owner; // owner changes when someone takes the Totem of NULL
         boolean dropGear = true;   // mirrors never drop (their gear is a copy)
         boolean mirror;
         boolean commander = false; // the mace-wielding leader of a legion
@@ -93,6 +93,8 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         long defendUntil = 0;      // a Worker fighting back (its job waits)
         UUID defendTarget;
         UUID backupFor;            // a backup Null: leaves when this attacker is dead or gone
+        String realm;              // a Realm Guard: id of the kingdom/city/region it patrols
+        boolean elite;             // an Elite Null (wind charges + mace)
         Pair(Wolf brain, Mannequin body, UUID owner) { this.brain = brain; this.body = body; this.owner = owner; }
     }
 
@@ -102,6 +104,9 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     final SquadAI squad;
     final Legs legs;
     Survival survival;
+    RealmGuards guards;
+    private final NamespacedKey totemKey;
+    private int ticks;
     private final Map<UUID, Pair> byBrain = new HashMap<>();
     private final Map<UUID, Pair> byBody = new HashMap<>();
     private final Map<UUID, Long> cooldown = new HashMap<>();
@@ -116,6 +121,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         this.royalGivenKey = new NamespacedKey(plugin, "royal_rod_given");
         this.supremeKey = new NamespacedKey(plugin, "supreme_rod");
         this.wraithKey = new NamespacedKey(plugin, "wraith_rod");
+        this.totemKey = new NamespacedKey(plugin, "null_totem");
         Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 1L, 1L);
         this.legs = new Legs(plugin, this);
         this.supremeAI = new SupremeAI(plugin, this);
@@ -175,6 +181,56 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         // workers.invulnerable: damage is cancelled in onDamage (not setInvulnerable, so we still see who hits them)
         p.brain.setInvulnerable(true);
         p.brain.setAware(false); // the worker AI moves him, not the wolf brain
+        return p;
+    }
+
+    /** A Realm Guard: NULL look (black, scrambled name) in the realm's colors, patrols that realm. */
+    Pair spawnGuard(org.bukkit.OfflinePlayer owner, Location l, String realmId, String realmName, String hex, boolean captain) {
+        ConfigurationSection g = plugin.getConfig().getConfigurationSection("realm-guards");
+        String name = randomName();
+        String tex = cfg().getString("skin-texture", "block/black_concrete");
+        var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
+        if (tex != null && !tex.isBlank())
+            profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
+        Pair p = spawn(owner, l, profile.build(), name, null);
+        p.realm = realmId;
+        p.dropGear = g != null && g.getBoolean("drop-loot", false);
+        net.kyori.adventure.text.format.TextColor col = net.kyori.adventure.text.format.TextColor.fromHexString(hex == null ? "#ffffff" : hex);
+        if (col == null) col = NamedTextColor.WHITE;
+        p.body.customName(Component.text(name, col).decorate(TextDecoration.OBFUSCATED));
+        if (g != null) p.damage = g.getDouble(captain ? "captain-damage" : "damage", captain ? 24.0 : 17.0);
+        double hp = g != null ? g.getDouble(captain ? "captain-health" : "health", captain ? 40.0 : 20.0) : 20.0;
+        var maxHp = p.body.getAttribute(Attribute.MAX_HEALTH);
+        if (maxHp != null) maxHp.setBaseValue(hp);
+        p.body.setHealth(hp);
+        if (captain) {
+            p.commander = true;
+            p.body.getEquipment().setItemInMainHand(gear(Material.MACE, Enchantment.DENSITY, 5, Enchantment.BREACH, 4, Enchantment.WIND_BURST, 3,
+                    Enchantment.FIRE_ASPECT, 2, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1));
+        }
+        // netherite with armor trims in the realm's color
+        TrimMaterial mat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_MATERIAL).get(NamespacedKey.minecraft(RealmGuards.trimFor(hex)));
+        TrimPattern pat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_PATTERN).get(NamespacedKey.minecraft(
+                g != null ? g.getString(captain ? "captain-trim-pattern" : "trim-pattern", captain ? "silence" : "sentry") : "sentry"));
+        if (mat != null && pat != null) {
+            EntityEquipment eq = p.body.getEquipment();
+            eq.setHelmet(trim(eq.getHelmet(), mat, pat));
+            eq.setChestplate(trim(eq.getChestplate(), mat, pat));
+            eq.setLeggings(trim(eq.getLeggings(), mat, pat));
+            eq.setBoots(trim(eq.getBoots(), mat, pat));
+        }
+        squad.add(p);
+        EntityEquipment eq = p.body.getEquipment();
+        ItemStack off = eq.getItemInOffHand();
+        if (off != null && off.getType() == Material.SHIELD && off.getItemMeta() instanceof org.bukkit.inventory.meta.ShieldMeta sm) {
+            sm.setBaseColor(RealmGuards.dyeFor(hex));
+            off.setItemMeta(sm);
+            eq.setItemInOffHand(off);
+        }
+        String job = squad.job(p);
+        try {
+            p.body.setDescription(Component.text((captain ? "Captain" : job != null ? job : "Guard") + " of " + realmName.replace('_', ' '), col));
+        } catch (Throwable ignored) { }
         return p;
     }
 
@@ -866,6 +922,15 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     private static ItemStack copy(ItemStack it) { return it == null ? null : it.clone(); }
 
     /** True if e is the owner or one of the owner's Nulls/mirrors. */
+    /** Friendly to this fake player: its owner and the owner's bots, except guards of realms at war with it. */
+    boolean friendlyTo(Pair p, Entity e) {
+        if (e == null) return false;
+        Pair o = byBrain.get(e.getUniqueId());
+        if (o == null) o = byBody.get(e.getUniqueId());
+        if (o != null && guards != null && guards.atWar(p, o)) return false;
+        return isFriendly(p.owner, e);
+    }
+
     boolean isFriendly(UUID owner, Entity e) {
         if (e == null) return false;
         if (e.getUniqueId().equals(owner)) return true;
@@ -937,7 +1002,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     }
 
     /** gear = helmet, chest, legs, boots, hand (null = full max netherite). */
-    private Pair spawn(Player owner, Location l, ResolvableProfile skin, String name, ItemStack[] gear) {
+    private Pair spawn(org.bukkit.OfflinePlayer owner, Location l, ResolvableProfile skin, String name, ItemStack[] gear) {
         int spd = cfg().getInt("speed-level", 2), str = cfg().getInt("strength-level", 2);
         int inf = PotionEffect.INFINITE_DURATION;
         Wolf brain = l.getWorld().spawn(l, Wolf.class, w -> {
@@ -999,7 +1064,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
     private int count(UUID owner, boolean royal) {
         int n = 0;
-        for (Pair p : byBrain.values()) if (p.owner.equals(owner) && p.royal == royal && !p.worker && !p.wraith && !p.assassin) n++;
+        for (Pair p : byBrain.values()) if (p.owner.equals(owner) && p.royal == royal && !p.worker && !p.wraith && !p.assassin && p.realm == null) n++;
         return n;
     }
 
@@ -1011,7 +1076,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         for (Pair p : new ArrayList<>(byBrain.values())) {
             if (owner != null && !p.owner.equals(owner)) continue;
             if (royal != null && p.royal != royal) continue;
-            if (royal != null && (p.worker || p.wraith || p.assassin)) continue; // these are sent away with their own rod
+            if (royal != null && (p.worker || p.wraith || p.assassin || p.realm != null)) continue; // these are sent away with their own rod / command
             p.body.getWorld().spawnParticle(Particle.PORTAL, p.body.getLocation().add(0, 1, 0), 40, 0.3, 0.8, 0.3, 0.5);
             remove(p);
             n++;
@@ -1030,6 +1095,9 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
     /** Glue each body to its brain. */
     private void tick() {
+        ticks++;
+        if (ticks % 10 == 0) totemCheck();
+        legs.waterTick();
         for (Pair p : new ArrayList<>(byBrain.values())) {
             if (!p.brain.isValid() || !p.body.isValid()) { remove(p); continue; }
             if (p.expireAt > 0 && System.currentTimeMillis() > p.expireAt) {
@@ -1041,12 +1109,14 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             if (physics()) {
                 // the body is the real thing (walks, falls, gets knocked back); the invisible brain just stays inside it
                 if (legs.unstuck(p)) continue; // was inside a block: stepped out
+                legs.clutch(p); // water bucket: break falls, get out of cobwebs
                 p.brain.teleport(p.body.getLocation());
                 p.brain.setVelocity(new Vector(0, 0, 0));
                 if (p.manual || p.worker) continue; // an AI is steering this one itself
                 LivingEntity t = p.brain.getTarget() instanceof LivingEntity le && le.isValid() && !le.isDead()
-                        && le.getWorld().equals(p.body.getWorld()) && !isFriendly(p.owner, le) ? le : null;
+                        && le.getWorld().equals(p.body.getWorld()) && !friendlyTo(p, le) ? le : null;
                 if (t != null) legs.chase(p, t, 2.4, true);
+                else if (p.realm != null) legs.brake(p); // guards: the patrol walks them
                 else {
                     Player o = Bukkit.getPlayer(p.owner);
                     if (o != null && !o.isDead()) legs.followOwner(p, o, 3.5);
@@ -1077,6 +1147,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         if (attacker.getUniqueId().equals(p.owner)) return true;
         Pair other = byBrain.get(attacker.getUniqueId());
         if (other == null) other = byBody.get(attacker.getUniqueId());
+        if (other != null && guards != null && guards.atWar(p, other)) return false; // guards of warring realms fight
         return other != null && other.owner.equals(p.owner);
     }
 
@@ -1182,6 +1253,76 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         if (byBrain.containsKey(id) || byBody.containsKey(id)) e.setCancelled(true);
     }
 
+    // ---------------------------------------------------------------- Totem of NULL
+
+    /** The Totem of NULL: whoever holds it in a hand commands the Null army bound to it (it never saves you from death). */
+    ItemStack totem(UUID army) {
+        ItemStack it = new ItemStack(Material.TOTEM_OF_UNDYING);
+        try { it.unsetData(io.papermc.paper.datacomponent.DataComponentTypes.DEATH_PROTECTION); } catch (Throwable ignored) { }
+        ItemMeta m = it.getItemMeta();
+        m.displayName(Component.text("Totem of NULL", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+        m.lore(List.of(
+                Component.text("Whoever holds this commands the NULL.", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("Right-click: follow / guard / stay", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("Left-click a target: attack it", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false)));
+        m.setEnchantmentGlintOverride(true);
+        m.getPersistentDataContainer().set(totemKey, PersistentDataType.STRING, army.toString());
+        it.setItemMeta(m);
+        return it;
+    }
+
+    boolean isTotem(ItemStack it) {
+        return it != null && it.hasItemMeta() && it.getItemMeta().getPersistentDataContainer().has(totemKey, PersistentDataType.STRING);
+    }
+
+    /** Normal Nulls and their Commanders go with the totem (not workers, guards, packs, royal guards or the Supreme). */
+    private static boolean followsTotem(Pair p) {
+        return !p.royal && !p.worker && !p.wraith && !p.assassin && !p.supreme && !p.mirror && p.realm == null && p.backupFor == null;
+    }
+
+    private void totemCheck() {
+        for (Player pl : Bukkit.getOnlinePlayers()) {
+            for (ItemStack it : new ItemStack[]{pl.getInventory().getItemInMainHand(), pl.getInventory().getItemInOffHand()}) {
+                if (!isTotem(it)) continue;
+                ItemMeta m = it.getItemMeta();
+                UUID army;
+                try { army = UUID.fromString(m.getPersistentDataContainer().get(totemKey, PersistentDataType.STRING)); } catch (Exception ex) { continue; }
+                if (army.equals(pl.getUniqueId())) continue;
+                int n = 0;
+                for (Pair p : byBrain.values()) {
+                    if (!p.owner.equals(army) || !followsTotem(p)) continue;
+                    p.owner = pl.getUniqueId();
+                    p.brain.setOwner(pl);
+                    if (p.brain.getTarget() != null && p.brain.getTarget().equals(pl)) p.brain.setTarget(null);
+                    n++;
+                }
+                m.getPersistentDataContainer().set(totemKey, PersistentDataType.STRING, pl.getUniqueId().toString());
+                it.setItemMeta(m);
+                pl.showTitle(net.kyori.adventure.title.Title.title(Component.text("Totem of NULL", NamedTextColor.DARK_PURPLE),
+                        Component.text(n + " Nulls obey you now", NamedTextColor.GRAY)));
+                pl.playSound(pl.getLocation(), Sound.ITEM_TOTEM_USE, 0.6f, 0.6f);
+                Player old = Bukkit.getPlayer(army);
+                if (old != null) old.sendMessage(Component.text("Your Totem of NULL is in " + pl.getName() + "'s hand. Your " + n + " Nulls obey them now!", NamedTextColor.RED));
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onTotemUse(PlayerInteractEvent e) {
+        if (e.getHand() != EquipmentSlot.HAND) return;
+        if (e.getAction() != Action.RIGHT_CLICK_AIR && e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        if (!isTotem(e.getPlayer().getInventory().getItemInMainHand())) return;
+        e.setCancelled(true);
+        squad.cycleOrder(e.getPlayer());
+    }
+
+    @EventHandler
+    public void onTotemDrop(org.bukkit.event.entity.ItemSpawnEvent e) {
+        if (!isTotem(e.getEntity().getItemStack())) return;
+        e.getEntity().setInvulnerable(true);     // no lava, fire or cactus
+        e.getEntity().setUnlimitedLifetime(true); // never despawns
+    }
+
     // ---------------------------------------------------------------- command
 
     @Override
@@ -1193,6 +1334,13 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         }
         if (a.length > 0 && a[0].equalsIgnoreCase("clear")) {
             s.sendMessage("§5Removed " + dismiss(null) + " fake player(s).");
+            return true;
+        }
+        if (a.length > 0 && a[0].equalsIgnoreCase("totem")) {
+            Player target = a.length > 1 ? Bukkit.getPlayerExact(a[1]) : (s instanceof Player p ? p : null);
+            if (target == null) { s.sendMessage("§cPlayer not found."); return true; }
+            target.getInventory().addItem(totem(target.getUniqueId()));
+            s.sendMessage("§5Gave a Totem of NULL to " + target.getName() + ". Whoever holds it in their hand commands their Nulls.");
             return true;
         }
         if (a.length > 0 && a[0].equalsIgnoreCase("supreme")) {
@@ -1226,7 +1374,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     @Override
     public List<String> onTabComplete(CommandSender s, Command cmd, String label, String[] a) {
         List<String> out = new ArrayList<>();
-        if (a.length == 1) { out.addAll(sizes().keySet()); out.add("all"); out.add("clear"); out.add("supreme"); out.addAll(SquadAI.ORDERS); }
+        if (a.length == 1) { out.addAll(sizes().keySet()); out.add("all"); out.add("clear"); out.add("supreme"); out.add("totem"); out.addAll(SquadAI.ORDERS); }
         if (a.length <= 2) for (Player p : Bukkit.getOnlinePlayers()) out.add(p.getName());
         String last = a.length == 0 ? "" : a[a.length - 1].toLowerCase();
         out.removeIf(x -> !x.toLowerCase().startsWith(last));

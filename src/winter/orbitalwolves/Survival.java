@@ -63,6 +63,7 @@ final class Survival implements Listener {
         int totemsMax;
         final UUID tabId = UUID.randomUUID();
         String tabName;
+        boolean noTab; // Realm Guards stay out of the Tab list (there can be hundreds)
     }
 
     private static final EquipmentSlot[] ARMOR = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
@@ -122,6 +123,7 @@ final class Survival implements Listener {
             if (it != null && !it.getType().isAir()) k.tpl.put(s, it.clone());
         }
         k.tabName = tabName(p);
+        k.noTab = p.realm != null && !plugin.getConfig().getBoolean("realm-guards.tab-list", false);
         kits.put(p.body.getUniqueId(), k);
         tabAdd(List.of(k), Bukkit.getOnlinePlayers());
         if (R().nextDouble() < cfg().getDouble("chat.hello-chance", 0.03)) Bukkit.getScheduler().runTaskLater(plugin, () -> say(p, "hello"), 20L + R().nextInt(60));
@@ -349,7 +351,7 @@ final class Survival implements Listener {
 
     /** Walking over items picks them up, like a player. */
     private void pickup(NullRod.Pair p, K k) {
-        if (!cfg().getBoolean("pick-up-items", true) || p.worker) return; // workers collect into your chests (their own job)
+        if (!cfg().getBoolean("pick-up-items", true) || p.worker || p.realm != null) return; // guards leave loot for the realm's people; // workers collect into your chests (their own job)
         for (Entity e : p.body.getNearbyEntities(1.0, 0.6, 1.0)) {
             if (!(e instanceof Item item) || !item.isValid() || item.getPickupDelay() > 0) continue;
             ItemStack st = item.getItemStack();
@@ -413,9 +415,16 @@ final class Survival implements Listener {
     /** Back next to the owner and not fighting: hand over what they found, restock items, replace broken gear. */
     private void restock(NullRod.Pair p, K k) {
         Player o = Bukkit.getPlayer(p.owner);
+        double d2;
+        if (p.realm != null) { // Realm Guards restock from their realm's stores once a minute while on patrol
+            if (p.brain.getTarget() != null || ticks % 1200 >= 20) return;
+            o = null;
+            d2 = 0;
+        } else {
         if (o == null || !o.getWorld().equals(p.body.getWorld()) || p.brain.getTarget() != null) return;
-        double d2 = o.getLocation().distanceSquared(p.body.getLocation());
-        if (!k.bag.isEmpty() && d2 < 4.5 * 4.5) {
+        d2 = o.getLocation().distanceSquared(p.body.getLocation());
+        }
+        if (o != null && !k.bag.isEmpty() && d2 < 4.5 * 4.5) {
             int n = 0;
             for (ItemStack it : k.bag) n += it.getAmount();
             for (ItemStack left : o.getInventory().addItem(k.bag.toArray(new ItemStack[0])).values()) o.getWorld().dropItemNaturally(o.getLocation(), left);
@@ -478,7 +487,16 @@ final class Survival implements Listener {
     }
 
     /** Drop the whole inventory on death like a real player (not mirrors: their gear is a copy of someone's). */
-    boolean dropsAll(NullRod.Pair p) { return !p.mirror && cfg().getBoolean("drop-everything", true); }
+    boolean dropsAll(NullRod.Pair p) {
+        if (p.realm != null) return plugin.getConfig().getBoolean("realm-guards.drop-loot", false); // or guards would be a netherite farm
+        return !p.mirror && cfg().getBoolean("drop-everything", true);
+    }
+
+    /** Use one of a limited item (true), or true anyway if this kit has no limit for it. */
+    boolean useLimited(NullRod.Pair p, String key) {
+        K k = kit(p);
+        return !k.max.containsKey(key) || take(p, key);
+    }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerKilled(PlayerDeathEvent e) {
@@ -576,6 +594,8 @@ final class Survival implements Listener {
 
     private void tabAdd(List<K> ks, java.util.Collection<? extends Player> to) {
         if (!tabOk || ks.isEmpty() || to.isEmpty() || !cfg().getBoolean("tab-list", true)) return;
+        ks = ks.stream().filter(k -> !k.noTab).toList();
+        if (ks.isEmpty()) return;
         try {
             List<Object> entries = new ArrayList<>();
             for (K k : ks) entries.add(entryCtor.newInstance(k.tabId, profileCtor.newInstance(k.tabId, k.tabName), true,

@@ -65,6 +65,66 @@ final class Legs {
     void forget(NullRod.Pair p) { ws.remove(p.body.getUniqueId()); }
     private static int now() { return Bukkit.getCurrentTick(); }
 
+    // ---------------------------------------------------------------- water bucket: clutch falls, wash away cobwebs
+
+    private final Map<Block, Integer> water = new HashMap<>(); // water a bot placed -> tick it picks it back up
+
+    /** Like a player with a water bucket: place water just before landing a big fall, or on a cobweb they're stuck in. */
+    void clutch(NullRod.Pair p) {
+        if (!cfg().getBoolean("smart.water-bucket", true)) return;
+        Mannequin m = p.body;
+        World w = m.getWorld();
+        if (w.isUltraWarm()) return; // water boils away in the Nether
+        Location l = m.getLocation();
+        Block feet = l.getBlock();
+        for (Block b : new Block[]{feet, feet.getRelative(0, 1, 0)}) {
+            if (b.getType() == Material.COBWEB) { pour(p, b); return; }
+        }
+        double vy = m.getVelocity().getY();
+        if (m.isOnGround() || m.isInWater() || vy > -0.5 || m.getFallDistance() < cfg().getDouble("smart.clutch-fall", 5)) return;
+        int look = 2 + (int) Math.ceil(-vy);
+        for (int i = 1; i <= look; i++) {
+            Block b = feet.getRelative(0, -i, 0);
+            if (b.isLiquid()) return;
+            if (b.isPassable()) continue;
+            if (i <= 1 + (int) Math.ceil(-vy)) { // landing next tick or the one after
+                Block at = b.getRelative(0, 1, 0);
+                if (at.getType().isAir()) pour(p, at);
+            }
+            return;
+        }
+    }
+
+    private void pour(NullRod.Pair p, Block at) {
+        if (water.containsKey(at)) return;
+        at.setType(Material.WATER);
+        water.put(at, now() + 14);
+        p.body.swingMainHand();
+        at.getWorld().playSound(at.getLocation(), org.bukkit.Sound.ITEM_BUCKET_EMPTY, 0.8f, 1f);
+    }
+
+    /** Pick the water back up (every tick). */
+    void waterTick() {
+        if (water.isEmpty()) return;
+        int t = now();
+        for (var it = water.entrySet().iterator(); it.hasNext(); ) {
+            var en = it.next();
+            if (en.getValue() > t) continue;
+            Block b = en.getKey();
+            if (b.getType() == Material.WATER) {
+                b.setType(Material.AIR);
+                b.getWorld().playSound(b.getLocation(), org.bukkit.Sound.ITEM_BUCKET_FILL, 0.6f, 1f);
+            }
+            it.remove();
+        }
+    }
+
+    /** Server stopping: take all placed water away. */
+    void cleanupWater() {
+        for (Block b : water.keySet()) if (b.getType() == Material.WATER) b.setType(Material.AIR);
+        water.clear();
+    }
+
     // ---------------------------------------------------------------- the body
 
     static void physical(Mannequin m) {

@@ -148,7 +148,11 @@ null-rod:
     outer-ring: 5.5
     hit-cooldown-ticks: 12
     crit-multiplier: 1.0      # damage x this on crit hits (damage itself is null-rod.damage)
-    shield-block-chance: 0.75
+    shield-block-chance: 1.0   # shields block every hit except axes (and hits from behind)
+    elite-chance: 0.15        # Elite Nulls: wind charges + wind-jump mace smashes
+    elite-wind-cooldown-ticks: 70
+    elite-jump-cooldown-ticks: 120
+    elite-jump-power: 1.25
     arrow-damage: 6.0
     shoot-cooldown-ticks: 28
     heal-amount: 8.0          # medic heal (half on you)
@@ -325,7 +329,9 @@ survival:
     build-and-dig: true    # no way through? pillar up, bridge gaps, jump steps
     dig-when-chasing: true # chasing an enemy they mine through walls like a player (never when just following you)
     dig-speed: 1.0         # 1.0 = an Efficiency V netherite pickaxe
-    sprint-jump: true
+    sprint-jump: true
+    water-bucket: true      # water clutch on big falls, water on cobwebs they're stuck in
+    clutch-fall: 5
   hunger: true             # food bar: they get hungry, eat food, heal when full, starve when empty
   limited-items: true      # pearls, golden apples, rockets, cobwebs, blocks and food run out...
   restock-distance: 8      # ...and get refilled when they come back near you (not in a fight)
@@ -353,3 +359,27 @@ survival:
     wraith: {food: 16, gapple: 4, pearl: 8, rocket: 32}
     assassin: {food: 16, gapple: 4, pearl: 8, web: 16, block: 16}
     worker: {food: 32, pearl: 4, block: 64, tools: 3}
+
+# Realm Guards: NULL soldiers that patrol a kingdom/empire/region/city from the Realms map (/realmguard <realm> <count>).
+# They kill people of realms at war with theirs (/realm war <a> <b>), hostile mobs, and anyone who hits them.
+realm-guards:
+  respawn-seconds: 60        # a dead guard comes back after this long (one at a time)
+  load-chunks: true          # keep guarded realms loaded so they always patrol
+  max-chunks-per-realm: 400  # bigger realms: only the middle part stays loaded
+  max-per-realm: 100
+  squad-size: 4              # patrols walk in squads; with 3+ squads, the first one holds the center
+  captain-min: 6             # realms with this many guards get a mace Captain
+  sight: 24                  # how far they spot enemies
+  chase-seconds: 10          # how long they chase someone who ran out of the realm
+  provoke-seconds: 60        # how long someone who hit a guard stays an enemy
+  attack-mobs: true
+  pin-radius: 40             # cities that are only a pin: guarded circle this big
+  route-step: 20
+  damage: 17.0
+  health: 20.0
+  captain-damage: 24.0
+  captain-health: 40.0
+  trim-pattern: sentry
+  captain-trim-pattern: silence
+  drop-loot: false           # true = their netherite drops when killed (they respawn, so it would be a farm)
+  tab-list: false
