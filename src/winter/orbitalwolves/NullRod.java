@@ -85,13 +85,14 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         boolean noBite = false;    // true = the wolf brain's bite does nothing (the AI does the hitting)
         int totems = 0;            // extra lives
         boolean worker = false;    // a Worker Null (digs, mines, farms, collects; never fights)
+        boolean wraith = false;    // an invisible Wraith (pack of 12, PvP AI)
         double damage = -1;        // -1 = use config damage
         long expireAt = 0;         // 0 = stays until killed
         Pair(Wolf brain, Mannequin body, UUID owner) { this.brain = brain; this.body = body; this.owner = owner; }
     }
 
     private final OrbitalWolves plugin;
-    private final NamespacedKey rodKey, sizeKey, pearlKey, commanderKey, royalKey, royalGivenKey, supremeKey;
+    private final NamespacedKey rodKey, sizeKey, pearlKey, commanderKey, royalKey, royalGivenKey, supremeKey, wraithKey;
     final SupremeAI supremeAI;
     private final Map<UUID, Pair> byBrain = new HashMap<>();
     private final Map<UUID, Pair> byBody = new HashMap<>();
@@ -106,6 +107,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         this.royalKey = new NamespacedKey(plugin, "royal_guard");
         this.royalGivenKey = new NamespacedKey(plugin, "royal_rod_given");
         this.supremeKey = new NamespacedKey(plugin, "supreme_rod");
+        this.wraithKey = new NamespacedKey(plugin, "wraith_rod");
         Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 1L, 1L);
         this.supremeAI = new SupremeAI(plugin, this);
     }
@@ -154,6 +156,111 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     private ConfigurationSection sup() {
         ConfigurationSection c = plugin.getConfig().getConfigurationSection("null-rod.supreme");
         return c != null ? c : plugin.getConfig().createSection("null-rod.supreme");
+    }
+
+    // ---------------------------------------------------------------- Wraith Rod (pack of 12)
+
+    private ConfigurationSection wr() {
+        ConfigurationSection c = plugin.getConfig().getConfigurationSection("null-rod.wraith");
+        return c != null ? c : plugin.getConfig().createSection("null-rod.wraith");
+    }
+
+    ItemStack wraithRod() {
+        ItemStack it = new ItemStack(Material.FISHING_ROD);
+        ItemMeta m = it.getItemMeta();
+        m.displayName(Component.text("Wraith Rod", NamedTextColor.BLUE, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+        m.lore(List.of(
+                Component.text("Right-click: a pack of " + wr().getInt("pack-size", 12) + " invisible Wraiths", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("appears where you look.", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("Maces, spears, riptide tridents, elytras.", NamedTextColor.BLUE).decoration(TextDecoration.ITALIC, false),
+                Component.text("Sneak + right-click: send them away", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false)));
+        m.setEnchantmentGlintOverride(true);
+        m.setUnbreakable(true);
+        m.getPersistentDataContainer().set(wraithKey, PersistentDataType.BYTE, (byte) 1);
+        it.setItemMeta(m);
+        return it;
+    }
+
+    private boolean isWraithRod(ItemStack it) {
+        return it != null && it.hasItemMeta() && it.getItemMeta().getPersistentDataContainer().has(wraithKey, PersistentDataType.BYTE);
+    }
+
+    List<Pair> wraithsOf(UUID owner) {
+        List<Pair> out = new ArrayList<>();
+        for (Pair p : byBrain.values()) if (p.wraith && p.owner.equals(owner) && p.body.isValid()) out.add(p);
+        return out;
+    }
+
+    int dismissWraiths(UUID owner) {
+        int n = 0;
+        for (Pair p : wraithsOf(owner)) { removePair(p); n++; }
+        return n;
+    }
+
+    private void useWraith(Player p) {
+        UUID me = p.getUniqueId();
+        if (p.isSneaking()) {
+            int n = dismissWraiths(me);
+            p.sendActionBar(Component.text(n > 0 ? "The Wraiths fade away." : "No Wraiths to send away.", NamedTextColor.BLUE));
+            return;
+        }
+        if (!wraithsOf(me).isEmpty()) { p.sendActionBar(Component.text("Your Wraith pack is already here.", NamedTextColor.RED)); return; }
+        UUID cdKey = new UUID(me.getMostSignificantBits() ^ 0x5752414954484cL, ~me.getLeastSignificantBits());
+        long now = System.currentTimeMillis(), wait = cooldown.getOrDefault(cdKey, 0L) - now;
+        if (wait > 0) { p.sendActionBar(Component.text("Wraith Rod recharging: " + (wait / 1000 + 1) + "s", NamedTextColor.RED)); return; }
+        cooldown.put(cdKey, now + wr().getInt("cooldown-seconds", 60) * 1000L);
+        Block tb = p.getTargetBlockExact(cfg().getInt("target-range", 300), FluidCollisionMode.NEVER);
+        Location center = tb != null ? tb.getLocation().add(0.5, 1, 0.5) : p.getLocation();
+        int n = wr().getInt("pack-size", 12);
+        World w = center.getWorld();
+        w.playSound(center, Sound.ENTITY_WARDEN_EMERGE, 1.5f, 1.4f);
+        for (int i = 0; i < n; i++) {
+            double a = i * Math.PI * 2 / n;
+            Location l = center.clone().add(Math.cos(a) * 3.5, 0, Math.sin(a) * 3.5);
+            if (!l.getBlock().isPassable()) l = center.clone();
+            w.spawnParticle(Particle.SOUL_FIRE_FLAME, l.clone().add(0, 1, 0), 25, 0.25, 0.8, 0.25, 0.03);
+            w.spawnParticle(Particle.LARGE_SMOKE, l.clone().add(0, 1, 0), 10, 0.25, 0.8, 0.25, 0.02);
+            spawnWraith(p, l, i);
+        }
+        p.sendActionBar(Component.text("The Wraith pack has arrived.", NamedTextColor.BLUE));
+    }
+
+    /** An invisible Wraith: max netherite with lapis rib trims (only the armor and weapon can be seen). */
+    Pair spawnWraith(Player owner, Location l, int idx) {
+        ConfigurationSection c = wr();
+        String name = c.getString("name", "Wraith");
+        var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
+        profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(cfg().getString("skin-texture", "block/black_concrete"))).build());
+        Pair p = spawn(owner, l, profile.build(), name, null);
+        p.wraith = true;
+        p.noBite = true;
+        p.dropGear = false;
+        p.totems = c.getInt("totems", 1);
+        EntityEquipment eq = p.body.getEquipment();
+        eq.setItemInMainHand(gear(Material.MACE, Enchantment.DENSITY, 5, Enchantment.BREACH, 4, Enchantment.WIND_BURST, 3,
+                Enchantment.FIRE_ASPECT, 2, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1));
+        try { eq.setDropChance(EquipmentSlot.HAND, 0f); } catch (Throwable ignored) { }
+        TrimMaterial mat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_MATERIAL).get(NamespacedKey.minecraft(c.getString("trim-material", "lapis")));
+        TrimPattern pat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_PATTERN).get(NamespacedKey.minecraft(c.getString("trim-pattern", "rib")));
+        if (mat != null && pat != null) {
+            eq.setHelmet(trim(eq.getHelmet(), mat, pat));
+            eq.setChestplate(trim(eq.getChestplate(), mat, pat));
+            eq.setLeggings(trim(eq.getLeggings(), mat, pat));
+            eq.setBoots(trim(eq.getBoots(), mat, pat));
+        }
+        p.body.setCustomNameVisible(false);
+        p.body.customName(null);
+        try { p.body.setDescription(null); } catch (Throwable ignored) { }
+        p.body.addPotionEffect(new PotionEffect(PotionEffectType.INVISIBILITY, PotionEffect.INFINITE_DURATION, 0, false, false));
+        double hp = c.getDouble("health", 40.0);
+        var maxHp = p.body.getAttribute(Attribute.MAX_HEALTH);
+        if (maxHp != null) maxHp.setBaseValue(hp);
+        p.body.setHealth(hp);
+        supremeAI.addWraith(p, idx,
+                gear(Material.MACE, Enchantment.DENSITY, 5, Enchantment.BREACH, 4, Enchantment.WIND_BURST, 3, Enchantment.FIRE_ASPECT, 2, Enchantment.UNBREAKING, 3),
+                gear(Material.NETHERITE_SPEAR, Enchantment.SHARPNESS, 5, Enchantment.LUNGE, 3, Enchantment.FIRE_ASPECT, 2, Enchantment.UNBREAKING, 3),
+                gear(Material.TRIDENT, Enchantment.RIPTIDE, 3, Enchantment.IMPALING, 5, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1));
+        return p;
     }
 
     // ---------------------------------------------------------------- Supreme Null Commander Rod
@@ -379,6 +486,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         Player p = e.getPlayer();
         ItemStack held = p.getInventory().getItemInMainHand();
         if (isSupremeRod(held)) { e.setCancelled(true); useSupreme(p); return; }
+        if (isWraithRod(held)) { e.setCancelled(true); useWraith(p); return; }
         boolean royal = isRoyalRod(held);
         if (!royal && !isRod(held)) return;
         e.setCancelled(true); // no fishing bobber
@@ -601,7 +709,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     @EventHandler(ignoreCancelled = true)
     public void onFish(PlayerFishEvent e) {
         ItemStack h = e.getPlayer().getInventory().getItemInMainHand();
-        if (isRod(h) || isRoyalRod(h) || isSupremeRod(h)) e.setCancelled(true);
+        if (isRod(h) || isRoyalRod(h) || isSupremeRod(h) || isWraithRod(h)) e.setCancelled(true);
     }
 
     // ---------------------------------------------------------------- summoning
@@ -719,7 +827,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
     private int count(UUID owner, boolean royal) {
         int n = 0;
-        for (Pair p : byBrain.values()) if (p.owner.equals(owner) && p.royal == royal && !p.worker) n++;
+        for (Pair p : byBrain.values()) if (p.owner.equals(owner) && p.royal == royal && !p.worker && !p.wraith) n++;
         return n;
     }
 
@@ -731,7 +839,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         for (Pair p : new ArrayList<>(byBrain.values())) {
             if (owner != null && !p.owner.equals(owner)) continue;
             if (royal != null && p.royal != royal) continue;
-            if (royal != null && p.worker) continue; // workers are sent away with their own rod
+            if (royal != null && (p.worker || p.wraith)) continue; // workers and wraiths are sent away with their own rod
             p.body.getWorld().spawnParticle(Particle.PORTAL, p.body.getLocation().add(0, 1, 0), 40, 0.3, 0.8, 0.3, 0.5);
             remove(p);
             n++;

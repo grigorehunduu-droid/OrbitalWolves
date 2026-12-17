@@ -18,6 +18,48 @@ pearl-trap:
     - YourName
 # Orbital Null Rod: summons fake players in max netherite that fight like dogs.
 null-rod:
+  # Wraith Rod (/wraith give): a pack of invisible Wraiths in max netherite with lapis rib trims.
+  # Roles: mace divers, spear lancers, riptide/trident throwers, brawlers. /wraith kill <player> = all of them hunt.
+  wraith:
+    name: Wraith
+    pack-size: 12
+    cooldown-seconds: 60
+    health: 40.0              # 20 hearts each
+    totems: 1                 # extra lives each
+    melee-damage: 11.0        # mace hit on the ground; crit-hops do 1.5x
+    hit-cooldown-ticks: 16
+    elytra-dives: true
+    max-in-air: 3             # at most this many mace-diving at once
+    dive-height: 16
+    dive-speed: 1.9
+    dive-max-distance: 60
+    dive-cooldown-seconds: 8
+    density-level: 5
+    smash-max-damage: 40.0
+    shockwave-radius: 3.0
+    spear-damage: 10.0        # spear lunge: this + speed x lunge-bonus
+    lunge-bonus: 4.0
+    lunge-speed: 1.5
+    spear-cooldown-ticks: 70
+    riptide: true
+    riptide-anywhere: true    # false = only in water or rain (like vanilla)
+    riptide-damage: 12.0
+    riptide-speed: 2.2
+    riptide-cooldown-ticks: 120
+    trident-damage: 10.0
+    trident-cooldown-ticks: 60
+    pearl-cooldown-seconds: 10
+    gapple-below: 0.35
+    gapple-cooldown-seconds: 30
+    max-combo: 1
+    combo-chance: 0.5
+    trim-material: lapis
+    trim-pattern: rib
+    assassin:
+      distance: 100
+      height: 30
+      flight-speed: 1.4
+      give-up-minutes: 10
   # Supreme Null Commander (/nullrod supreme): one boss with an elytra-mace PvP AI. Never attacks on sight.
   supreme:
     # /scommander kill <player>: appears this far away, flies in with an elytra and hunts them
@@ -26,7 +68,6 @@ null-rod:
       height: 30              # blocks above the target when he appears
       flight-speed: 1.4       # blocks per tick while flying in
       give-up-minutes: 10
-      leave-after-kill: true
     name: '__________'
     max-alive: 1              # per owner
     cooldown-seconds: 60

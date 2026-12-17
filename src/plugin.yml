@@ -41,6 +41,11 @@ commands:
     usage: /scommander kill <player>
     aliases: [scomander, scmd]
     permission: orbitalwolves.nullrod
+  wraith:
+    description: Wraith pack (give, kill <player>, status, stop)
+    usage: /wraith kill <player>
+    aliases: [wraiths, wr]
+    permission: orbitalwolves.nullrod
 permissions:
   orbitalwolves.worker:
     description: Command your own Worker Nulls
