@@ -42,6 +42,7 @@ null-rod:
   commander:
     enabled: true
     name: '__________'
+    random-middle-letter: true   # one random letter in the middle, e.g. _____K____
     damage: 24.0        # one mace hit (plus a launch into the air)
     health: 40.0
     size: 1.0           # 1.0 = normal player size

@@ -321,6 +321,12 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     Pair summonCommanderAt(Player owner, Location l, boolean royal) {
         ConfigurationSection c = royal ? rg().getConfigurationSection("captain") : cfg().getConfigurationSection("commander");
         String name = royal ? playerName() : (c != null ? c.getString("name", "__________") : "__________");
+        // Null Commanders: one random letter in the middle of the name, e.g. _____K____
+        if (!royal && name.length() > 1 && (c == null || c.getBoolean("random-middle-letter", true))) {
+            String letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+            int mid = name.length() / 2;
+            name = name.substring(0, mid) + letters.charAt(ThreadLocalRandom.current().nextInt(letters.length())) + name.substring(mid + 1);
+        }
         String tex = royal ? "" : cfg().getString("skin-texture", "block/black_concrete");
         var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
         if (tex != null && !tex.isBlank())
