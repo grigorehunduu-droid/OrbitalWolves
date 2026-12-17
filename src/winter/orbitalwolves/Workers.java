@@ -284,7 +284,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         }
         long now = System.currentTimeMillis(), wait = cooldown.getOrDefault(me, 0L) - now;
         if (wait > 0) { p.sendActionBar(Component.text("Worker Rod recharging: " + (wait / 1000 + 1) + "s", NamedTextColor.RED)); return; }
-        int room = Math.max(0, c().getInt("max-alive", 16) - rod.workersOf(me).size());
+        int cap = c().getInt("max-alive", 0); // 0 = no limit
+        int room = cap <= 0 ? Integer.MAX_VALUE : Math.max(0, cap - rod.workersOf(me).size());
         int n = Math.min(room, sizes().getOrDefault(held.getItemMeta().getPersistentDataContainer()
                 .getOrDefault(sizeKey, PersistentDataType.STRING, "small"), 2));
         if (n <= 0) { p.sendActionBar(Component.text("You already have the max Worker Nulls.", NamedTextColor.RED)); return; }
@@ -2191,7 +2192,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 plugin.saveConfig();
             }
             case "status" -> {
-                p.sendMessage("§bWorker Nulls: §f" + rod.workersOf(me).size() + " §7(max " + c().getInt("max-alive", 16) + ")");
+                p.sendMessage("§bWorker Nulls: §f" + rod.workersOf(me).size() + " §7(" + (c().getInt("max-alive", 0) <= 0 ? "no limit" : "max " + c().getInt("max-alive", 0)) + ")");
                 Job j = jobs.get(me);
                 p.sendMessage(j == null ? Component.text("No job - following you.", NamedTextColor.GRAY) : statusLine(j));
                 List<Block> ch = chests(me);

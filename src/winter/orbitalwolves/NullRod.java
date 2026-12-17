@@ -228,7 +228,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             p.sendActionBar(Component.text(n > 0 ? "The Wraiths fade away." : "No Wraiths to send away.", NamedTextColor.BLUE));
             return;
         }
-        if (!wraithsOf(me).isEmpty()) { p.sendActionBar(Component.text("Your Wraith pack is already here.", NamedTextColor.RED)); return; }
+        if (wr().getBoolean("one-pack-only", false) && !wraithsOf(me).isEmpty()) { p.sendActionBar(Component.text("Your Wraith pack is already here.", NamedTextColor.RED)); return; }
         UUID cdKey = new UUID(me.getMostSignificantBits() ^ 0x5752414954484cL, ~me.getLeastSignificantBits());
         long now = System.currentTimeMillis(), wait = cooldown.getOrDefault(cdKey, 0L) - now;
         if (wait > 0) { p.sendActionBar(Component.text("Wraith Rod recharging: " + (wait / 1000 + 1) + "s", NamedTextColor.RED)); return; }
@@ -330,7 +330,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             p.sendActionBar(Component.text(n > 0 ? "The Null Assassins vanish." : "No Null Assassins to send away.", NamedTextColor.RED));
             return;
         }
-        if (!assassinsOf(me).isEmpty()) { p.sendActionBar(Component.text("Your Null Assassins are already here.", NamedTextColor.RED)); return; }
+        if (asn().getBoolean("one-pack-only", false) && !assassinsOf(me).isEmpty()) { p.sendActionBar(Component.text("Your Null Assassins are already here.", NamedTextColor.RED)); return; }
         UUID cdKey = new UUID(me.getMostSignificantBits() ^ 0x415353415353L, ~me.getLeastSignificantBits() ^ 7);
         long now = System.currentTimeMillis(), wait = cooldown.getOrDefault(cdKey, 0L) - now;
         if (wait > 0) { p.sendActionBar(Component.text("Assassin Rod recharging: " + (wait / 1000 + 1) + "s", NamedTextColor.RED)); return; }
