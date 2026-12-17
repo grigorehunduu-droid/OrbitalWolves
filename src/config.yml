@@ -281,12 +281,19 @@ workers:
     small: 2
     medium: 4
     large: 8
-    mega: 16
-  max-alive: 16              # per player
+    mega: 50
+  max-alive: 50              # per player
   cooldown-seconds: 10
+  load-chunks: true # keep the chunks around every Worker loaded, so they work with nobody near
+  load-chunk-radius: 1 # 1 = the chunk they stand in + the 8 around it
   invulnerable: true
-  speed: 0.6                 # blocks per tick
-  break-ticks: 4             # ticks per block, per worker (4 = 5 blocks a second each)
+  walk-speed: 0.25 # blocks per tick when walking (a sprinting player is about 0.28)
+  reach: 4.5 # how far they reach to break or place, like a player
+  path-max-nodes: 2500 # how hard they look for a way (lower = less lag)
+  path-searches-per-tick: 4
+  tool-efficiency: 0 # Efficiency level of their tools (0 = plain netherite tools: stone takes 1/4 s, obsidian 8 s)
+  break-speed: 1.0 # x faster breaking (1.0 = like a player)
+  break-delay-ticks: 5 # wait between blocks, like a player
   max-side: 256              # biggest dig area side
   default-radius: 24
   max-radius: 64

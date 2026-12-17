@@ -6,6 +6,7 @@ import org.bukkit.block.structure.Mirror;
 import org.bukkit.block.structure.StructureRotation;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -56,6 +57,7 @@ import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.util.RayTraceResult;
 import org.bukkit.util.Vector;
 
 /**
@@ -141,6 +143,17 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         int entry = -1, phase;
         org.bukkit.entity.LivingEntity prey;
         int chase;
+        // walking: a path of block cells (feet positions) and where it leads
+        List<Long> path;
+        int pi, pathAge, fails;
+        long goalKey = Long.MIN_VALUE;
+        Location goalPoint;
+        boolean giveUp;
+        // breaking like a player: one block at a time, with progress and cracks
+        Block mining;
+        double prog;
+        int mineT, delay, minedTick = -1;
+        final ArrayDeque<Block> pillar = new ArrayDeque<>(); // dirt they stood on to reach high logs (taken down after)
     }
 
     /** Mobs a gatherer is hunting -> the build job that wants their drops. */
@@ -317,10 +330,49 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         if (isRod(e.getPlayer().getInventory().getItemInMainHand())) e.setCancelled(true);
     }
 
+    // ================================================================ chunk loading around every Worker
+
+    private final Map<UUID, Set<Long>> workerChunks = new HashMap<>(); // world -> chunks kept loaded for Workers
+
+    /** Keeps the chunks around every Worker Null loaded, so they keep working (and walking) with nobody near. */
+    private void keepWorkerChunks(boolean refresh) {
+        boolean on = c().getBoolean("load-chunks", true);
+        int r = Math.max(0, Math.min(3, c().getInt("load-chunk-radius", 1)));
+        Map<UUID, Set<Long>> want = new HashMap<>();
+        if (on) for (NullRod.Pair p : rod.workersOfAll()) {
+            Location l = p.body.getLocation();
+            Set<Long> s = want.computeIfAbsent(l.getWorld().getUID(), k -> new HashSet<>());
+            int cx = l.getBlockX() >> 4, cz = l.getBlockZ() >> 4;
+            for (int x = -r; x <= r; x++) for (int z = -r; z <= r; z++) s.add(((long) (cx + x) << 32) | ((cz + z) & 0xFFFFFFFFL));
+        }
+        for (var en : workerChunks.entrySet()) { // let go of chunks no Worker is near any more
+            World w = Bukkit.getWorld(en.getKey());
+            if (w == null) continue;
+            Set<Long> keep = want.getOrDefault(en.getKey(), Set.of());
+            for (long k : en.getValue()) {
+                if (keep.contains(k)) continue;
+                int x = (int) (k >> 32), z = (int) k;
+                boolean job = false;
+                for (Job j : jobs.values()) if (j.world.equals(w) && j.chunks.contains(k)) { job = true; break; }
+                if (!job && !ChunkLoader.kept(plugin, w, x, z)) w.removePluginChunkTicket(x, z, plugin);
+            }
+        }
+        for (var en : want.entrySet()) {
+            World w = Bukkit.getWorld(en.getKey());
+            if (w == null) continue;
+            Set<Long> had = workerChunks.getOrDefault(en.getKey(), Set.of());
+            for (long k : en.getValue()) if (refresh || !had.contains(k)) w.addPluginChunkTicket((int) (k >> 32), (int) k, plugin);
+        }
+        workerChunks.clear();
+        workerChunks.putAll(want);
+    }
+
     // ================================================================ main loop
 
     private void tick() {
         ticks++;
+        searches = 0;
+        if (ticks % 20 == 0) keepWorkerChunks(ticks % 200 == 0); // every 10 s re-add, in case the pearl trap reset tickets
         Map<UUID, List<NullRod.Pair>> byOwner = new HashMap<>();
         for (NullRod.Pair p : rod.allWorkers()) byOwner.computeIfAbsent(p.owner, k -> new ArrayList<>()).add(p);
         // forget dead workers; give their unfinished block back to the job
@@ -410,7 +462,9 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 } catch (Throwable ex) {
                     plugin.getLogger().warning("[workers] " + ex);
                     s.target = null;
+                    s.path = null;
                 }
+                if (s.mining != null && s.minedTick != ticks) { crack(p, s.mining, 0f); s.mining = null; s.prog = 0; } // stopped: crack goes away
             }
         }
     }
@@ -420,12 +474,13 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         double a = i * Math.PI * 2 / Math.max(1, n) + ticks * 0.004;
         double r = 2.2 + n * 0.12;
         Location goal = o.getLocation().add(Math.cos(a) * r, 0, Math.sin(a) * r);
-        Location cur = p.body.getLocation();
-        if (cur.getWorld().equals(goal.getWorld()) && cur.distanceSquared(goal) < 0.3) {
-            if (ticks % 5 == 0) { Location l = cur.clone(); face(l, o.getEyeLocation().toVector()); p.body.teleport(l); }
-            return;
+        WS s = ws.computeIfAbsent(p, k -> new WS());
+        if (go(p, s, null, goal, 1.6, null, false, walk() * 1.15) && ticks % 5 == 0) {
+            Location l = p.body.getLocation();
+            face(l, o.getEyeLocation().toVector());
+            p.body.teleport(l);
         }
-        move(p, goal, o.getEyeLocation().toVector(), c().getDouble("speed", 0.6) * 0.7);
+        s.giveUp = false;
     }
 
     private void work(NullRod.Pair p, WS s, Job j, Player o, int i, int n) {
@@ -437,11 +492,12 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             if (p.body.getEquipment().getItemInMainHand().getType() != t.getType()) p.body.getEquipment().setItemInMainHand(t.clone());
         }
         Block b = s.target;
-        Vector look = b.getLocation().add(0.5, 0.5, 0.5).toVector();
-        if (!move(p, stand(j, b, p.body.getLocation()), look, c().getDouble("speed", 0.6))) return;
-        if (s.breakT < 0) s.breakT = Math.max(1, c().getInt("break-ticks", 4));
-        if (s.breakT % 2 == 0) p.body.swingMainHand();
-        if (--s.breakT > 0) return;
+        if (!stillValid(j, b)) { s.target = null; return; }
+        if (!go(p, s, b, null, 0, j, false, walk())) {
+            if (s.giveUp) { s.giveUp = false; s.target = null; j.skipped++; }
+            return;
+        }
+        if (!mine(p, s, b, toolFor(b.getType(), j.kind))) return;
         s.target = null;
         if (!stillValid(j, b)) return;
         List<ItemStack> drops = brk(j, b, p);
@@ -477,7 +533,10 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             j.claimedItems.add(s.item.getUniqueId());
         }
         Location at = s.item.getLocation();
-        if (!move(p, at.clone(), at.toVector(), c().getDouble("speed", 0.6))) return;
+        if (!go(p, s, null, at.clone(), 1.2, null, false, walk())) {
+            if (s.giveUp) { s.giveUp = false; j.claimedItems.remove(s.item.getUniqueId()); s.item = null; }
+            return;
+        }
         p.body.swingMainHand();
         List<ItemStack> left = deposit(j.owner, List.of(s.item.getItemStack()));
         j.claimedItems.remove(s.item.getUniqueId());
@@ -491,8 +550,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         j.broken++;
     }
 
-    /** Fly toward goal (through blocks). true = arrived. */
-    private boolean move(NullRod.Pair p, Location goal, Vector look, double speed) {
+    /** Old movement: fly straight there. Only used by builders when no spot within reach can be walked to (high walls). */
+    private boolean fly(NullRod.Pair p, Location goal, Vector look, double speed) {
         Location cur = p.body.getLocation();
         if (!cur.getWorld().equals(goal.getWorld()) || cur.distanceSquared(goal) > 80 * 80) {
             cur.getWorld().spawnParticle(Particle.PORTAL, cur.clone().add(0, 1, 0), 30, 0.3, 0.8, 0.3, 0.5);
@@ -514,16 +573,379 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         if (dir.lengthSquared() > 0.0001) l.setDirection(dir);
     }
 
-    private static Location stand(Job j, Block b, Location cur) {
-        if (j.kind == Kind.DIG || j.kind == Kind.TRENCH || j.kind == Kind.MINE) return b.getLocation().add(0.5, 1, 0.5);
-        Vector side = cur.toVector().subtract(b.getLocation().add(0.5, 0, 0.5).toVector()).setY(0);
-        if (side.lengthSquared() < 0.01) side = new Vector(1, 0, 0);
-        side.normalize().multiply(1.3);
-        Location l = b.getLocation().add(0.5 + side.getX(), j.kind == Kind.CHOP ? -0.5 : 0, 0.5 + side.getZ());
-        l.setWorld(b.getWorld());
-        return l;
+    // ================================================================ walking like a player (path finding)
+
+    private int searches; // path searches this tick (spread out, so 50 workers don't lag)
+    private static final int[][] DIRS = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+
+    private double walk() { return c().getDouble("walk-speed", 0.25); }
+    private double reach() { return c().getDouble("reach", 4.5); }
+
+    private static long pk(int x, int y, int z) { return ((long) (x & 0x3FFFFFF) << 38) | ((long) (z & 0x3FFFFFF) << 12) | (y & 0xFFF); }
+    private static int px(long k) { return (int) (k >> 38); }
+    private static int pz(long k) { return (int) ((k << 26) >> 38); }
+    private static int py(long k) { return (int) ((k << 52) >> 52); }
+
+    /** Air-like: you can walk through it (no lava, fire, cobwebs, berry bushes, powder snow). */
+    private static boolean open(Block b) {
+        Material m = b.getType();
+        if (m == Material.LAVA || m == Material.FIRE || m == Material.SOUL_FIRE || m == Material.COBWEB
+                || m == Material.SWEET_BERRY_BUSH || m == Material.POWDER_SNOW || m == Material.WITHER_ROSE) return false;
+        return b.isPassable();
     }
 
+    /** You can stand here: feet and head free, something solid under you (or in water / on a ladder). */
+    private static boolean standable(World w, int x, int y, int z) {
+        Block feet = w.getBlockAt(x, y, z);
+        if (feet.getType() == Material.WATER || Tag.CLIMBABLE.isTagged(feet.getType())) return true;
+        Block floor = w.getBlockAt(x, y - 1, z);
+        Material f = floor.getType();
+        if (floor.isPassable() || f == Material.LAVA || f == Material.MAGMA_BLOCK || f == Material.CACTUS || f == Material.CAMPFIRE) return false;
+        return !Tag.FENCES.isTagged(f) && !Tag.WALLS.isTagged(f) && !Tag.FENCE_GATES.isTagged(f);
+    }
+
+    private static boolean natural(Block b) {
+        Material m = b.getType();
+        return Tag.BASE_STONE_OVERWORLD.isTagged(m) || Tag.BASE_STONE_NETHER.isTagged(m) || Tag.DIRT.isTagged(m) || Tag.SAND.isTagged(m)
+                || m == Material.GRAVEL || m == Material.CLAY || m == Material.SANDSTONE || m == Material.RED_SANDSTONE
+                || m == Material.END_STONE || m == Material.SNOW_BLOCK || m == Material.ICE || m.name().endsWith("_ORE")
+                || Tag.TERRACOTTA.isTagged(m) || m == Material.GRASS_BLOCK || m == Material.MYCELIUM || m == Material.PODZOL;
+    }
+
+    private static boolean nearLiquid(Block b) {
+        for (BlockFace f : new BlockFace[]{BlockFace.UP, BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST, BlockFace.DOWN})
+            if (b.getRelative(f).isLiquid()) return true;
+        return false;
+    }
+
+    /** May a worker on this job dig through this block on its way (like a player tunnelling)? */
+    private boolean digAllowed(Job j, Block b) {
+        if (j == null || !breakable(b) || b.isLiquid() || nearLiquid(b)) return false;
+        int x = b.getX(), y = b.getY(), z = b.getZ();
+        boolean inBox = x >= j.x1 && x <= j.x2 && y >= j.y1 && y <= j.y2 && z >= j.z1 && z <= j.z2;
+        return switch (j.kind) {
+            case DIG -> inBox;
+            case TRENCH -> inBox && (x < j.x1 + j.edge || x > j.x2 - j.edge || z < j.z1 + j.edge || z > j.z2 - j.edge);
+            case MINE -> natural(b) && (inBox || j.want.contains(b.getType()));
+            case CHOP -> Tag.LEAVES.isTagged(b.getType());
+            case BUILD -> natural(b); // gathering materials for a build
+            case FARM, COLLECT -> false;
+        };
+    }
+
+    /** 0 = free, more = it has to be broken first, -1 = can't go there. */
+    private double cellCost(World w, int x, int y, int z, Job dig) {
+        if (!w.isChunkLoaded(x >> 4, z >> 4) || y < w.getMinHeight() || y >= w.getMaxHeight()) return -1;
+        Block b = w.getBlockAt(x, y, z);
+        if (open(b)) return 0;
+        if (dig == null || !digAllowed(dig, b)) return -1;
+        return 2 + 1.0 / perTick(b, toolFor(b.getType(), Kind.DIG)) / 4.0;
+    }
+
+    /** Standing with feet in this cell, can the worker work on the target (or is it close enough to the point)? */
+    private boolean atGoal(World w, int x, int y, int z, Block t, Location point, double radius) {
+        if (t != null) {
+            int tx = t.getX(), ty = t.getY(), tz = t.getZ();
+            if (tx == x && tz == z && (ty == y || ty == y + 1)) return false; // can't stand inside it
+            int dFeet = Math.abs(tx - x) + Math.abs(ty - y) + Math.abs(tz - z), dHead = Math.abs(tx - x) + Math.abs(ty - y - 1) + Math.abs(tz - z);
+            if (dFeet == 1 || dHead == 1) return true; // right next to it
+            Location eye = new Location(w, x + 0.5, y + 1.62, z + 0.5);
+            Location c = t.getLocation().add(0.5, 0.5, 0.5);
+            double d = eye.distance(c);
+            if (d > reach()) return false;
+            if (!open(w.getBlockAt(x, y, z)) || !open(w.getBlockAt(x, y + 1, z))) return false;
+            RayTraceResult r = w.rayTraceBlocks(eye, c.toVector().subtract(eye.toVector()).normalize(), d + 0.6, FluidCollisionMode.NEVER, true);
+            if (t.isPassable()) return r == null || r.getHitPosition().distance(eye.toVector()) > d - 0.4;
+            return r != null && t.equals(r.getHitBlock());
+        }
+        double dx = x + 0.5 - point.getX(), dz = z + 0.5 - point.getZ();
+        return dx * dx + dz * dz <= radius * radius && Math.abs(y - point.getY()) <= 2;
+    }
+
+    private double heur(int x, int y, int z, Block t, Location point, double radius) {
+        if (t != null) {
+            double dx = x + 0.5 - (t.getX() + 0.5), dy = y + 1.6 - (t.getY() + 0.5), dz = z + 0.5 - (t.getZ() + 0.5);
+            return Math.max(0, Math.sqrt(dx * dx + dy * dy + dz * dz) - reach());
+        }
+        double dx = x + 0.5 - point.getX(), dz = z + 0.5 - point.getZ();
+        return Math.max(0, Math.sqrt(dx * dx + dz * dz) - radius) + Math.abs(y - point.getY()) * 0.5;
+    }
+
+    private record Node(long k, double f) { }
+
+    /** A* over block cells: walk, step up 1, drop up to 3, and (on dig jobs) tunnel through blocks. Null = no way. */
+    private List<Long> search(World w, int sx, int sy, int sz, Block t, Location point, double radius, Job dig) {
+        int limit = c().getInt("path-max-nodes", 2500);
+        long start = pk(sx, sy, sz);
+        Map<Long, Long> from = new HashMap<>();
+        Map<Long, Double> g = new HashMap<>();
+        java.util.PriorityQueue<Node> open = new java.util.PriorityQueue<>(Comparator.comparingDouble(Node::f));
+        g.put(start, 0.0);
+        open.add(new Node(start, heur(sx, sy, sz, t, point, radius)));
+        long best = start;
+        double bestH = heur(sx, sy, sz, t, point, radius), startH = bestH;
+        int n = 0;
+        while (!open.isEmpty() && n++ < limit) {
+            Node cur = open.poll();
+            long k = cur.k();
+            int x = px(k), y = py(k), z = pz(k);
+            double gk = g.get(k);
+            if (cur.f() > gk + heur(x, y, z, t, point, radius) + 1e-6) continue; // old entry
+            if (atGoal(w, x, y, z, t, point, radius)) return trace(from, k);
+            double h0 = heur(x, y, z, t, point, radius);
+            if (h0 < bestH) { bestH = h0; best = k; }
+            for (int[] d : DIRS) for (int dy = 1; dy >= -3; dy--) {
+                int nx = x + d[0], nz = z + d[1], ny = y + dy;
+                if (!standable(w, nx, ny, nz)) continue;
+                Job dg = dy >= -1 ? dig : null;
+                double cost = dy == 1 ? 1.6 : dy == 0 ? 1.0 : 1.0 + 0.3 * -dy;
+                boolean ok = true;
+                for (int yy = ny; yy <= Math.max(ny + 1, y + 1) && ok; yy++) { double cc = cellCost(w, nx, yy, nz, dg); if (cc < 0) ok = false; else cost += cc; }
+                if (ok && dy == 1) { double cc = cellCost(w, x, y + 2, z, dg); if (cc < 0) ok = false; else cost += cc; }
+                if (ok) relax(open, from, g, k, pk(nx, ny, nz), gk + cost, t, point, radius);
+            }
+            if (dig != null && standable(w, x, y - 1, z)) { // dig straight down
+                double cc = cellCost(w, x, y - 1, z, dig);
+                if (cc > 0) relax(open, from, g, k, pk(x, y - 1, z), gk + 1 + cc, t, point, radius);
+            }
+        }
+        if (best != start && bestH < startH - 1.5) return trace(from, best); // not all the way: get closer, then look again
+        return null;
+    }
+
+    private void relax(java.util.PriorityQueue<Node> open, Map<Long, Long> from, Map<Long, Double> g, long k, long nk, double ng, Block t, Location point, double radius) {
+        Double old = g.get(nk);
+        if (old != null && old <= ng) return;
+        g.put(nk, ng);
+        from.put(nk, k);
+        open.add(new Node(nk, ng + heur(px(nk), py(nk), pz(nk), t, point, radius)));
+    }
+
+    private static List<Long> trace(Map<Long, Long> from, long k) {
+        ArrayList<Long> out = new ArrayList<>();
+        Long c = k;
+        while (c != null && from.containsKey(c)) { out.add(c); c = from.get(c); }
+        java.util.Collections.reverse(out);
+        return out;
+    }
+
+    /** A free cell near ref where the goal is met (for pearls and long teleports). */
+    private Location findStand(World w, Location ref, Block t, Location point, double radius, int r) {
+        int bx = ref.getBlockX(), by = ref.getBlockY(), bz = ref.getBlockZ();
+        Location best = null;
+        double bd = Double.MAX_VALUE;
+        for (int x = -r; x <= r; x++) for (int y = -r; y <= r; y++) for (int z = -r; z <= r; z++) {
+            int cx = bx + x, cy = by + y, cz = bz + z;
+            if (!w.isChunkLoaded(cx >> 4, cz >> 4) || !standable(w, cx, cy, cz) || !open(w.getBlockAt(cx, cy, cz)) || !open(w.getBlockAt(cx, cy + 1, cz))) continue;
+            if (!atGoal(w, cx, cy, cz, t, point, radius)) continue;
+            double d = x * x + y * y + z * z;
+            if (d < bd) { bd = d; best = new Location(w, cx + 0.5, cy, cz + 0.5); }
+        }
+        return best;
+    }
+
+    private void pearlTo(NullRod.Pair p, Location to, Vector look) {
+        Location from = p.body.getLocation();
+        from.getWorld().playSound(from, Sound.ENTITY_ENDER_PEARL_THROW, 0.8f, 0.8f);
+        from.getWorld().spawnParticle(Particle.PORTAL, from.clone().add(0, 1, 0), 25, 0.3, 0.8, 0.3, 0.5);
+        p.body.swingMainHand();
+        face(to, look);
+        p.body.teleport(to);
+        to.getWorld().spawnParticle(Particle.PORTAL, to.clone().add(0, 1, 0), 25, 0.3, 0.8, 0.3, 0.5);
+        to.getWorld().playSound(to, Sound.ENTITY_ENDERMAN_TELEPORT, 0.7f, 1.2f);
+    }
+
+    /** Not on the ground: fall (like gravity). true = falling this tick. */
+    private static boolean fall(NullRod.Pair p) {
+        Location l = p.body.getLocation();
+        World w = l.getWorld();
+        Block feet = l.getBlock();
+        if (feet.isLiquid() || Tag.CLIMBABLE.isTagged(feet.getType())) return false;
+        Block below = l.clone().add(0, -0.05, 0).getBlock();
+        if (!below.isPassable() || below.isLiquid()) return false;
+        int gy = below.getY();
+        while (gy > w.getMinHeight() && w.getBlockAt(l.getBlockX(), gy, l.getBlockZ()).isPassable() && !w.getBlockAt(l.getBlockX(), gy, l.getBlockZ()).isLiquid()) gy--;
+        l.setY(Math.max(gy + 1, l.getY() - 0.6));
+        p.body.teleport(l);
+        return true;
+    }
+
+    /**
+     * Walk to the target block (until it is in reach, 4.5 blocks, and in sight) or to a point.
+     * Dig jobs tunnel through blocks like a player. true = in place, ready to work.
+     * If there is no way: pearl to a free spot near it, builders fly, otherwise s.giveUp after 3 tries.
+     */
+    private boolean go(NullRod.Pair p, WS s, Block t, Location point, double radius, Job dig, boolean flyFallback, double speed) {
+        Location cur = p.body.getLocation();
+        World w = cur.getWorld();
+        Location ref = t != null ? t.getLocation().add(0.5, 0.5, 0.5) : point;
+        Vector look = t != null ? ref.toVector() : point.toVector().add(new Vector(0, 1.6, 0));
+        if (!w.equals(ref.getWorld()) || cur.distanceSquared(ref) > 80 * 80) { // very far: teleport like before
+            Location to = findStand(ref.getWorld(), ref, t, point, radius, 5);
+            pearlTo(p, to != null ? to : ref.clone(), look);
+            s.path = null;
+            return false;
+        }
+        long gk = t != null ? pk(t.getX(), t.getY(), t.getZ()) : Long.MAX_VALUE;
+        if (gk != s.goalKey || (t == null && (s.goalPoint == null || s.goalPoint.distanceSquared(point) > 4))) {
+            s.goalKey = gk;
+            s.goalPoint = point == null ? null : point.clone();
+            s.path = null;
+            s.fails = 0;
+        }
+        int fx = cur.getBlockX(), fy = (int) Math.floor(cur.getY() + 0.01), fz = cur.getBlockZ();
+        boolean walking = s.path != null && s.pi < s.path.size();
+        if (!walking && !s.pillar.isEmpty() && (t == null || t.getY() < fy - 1)) { // done up there: take the dirt pillar down
+            Block top = s.pillar.peek();
+            if (top.getType() != Material.DIRT) s.pillar.pop();
+            else if (top.getX() == fx && top.getZ() == fz && top.getY() == fy - 1) {
+                if (mine(p, s, top, SHOVEL)) { top.setType(Material.AIR, true); s.pillar.pop(); }
+                return false;
+            } else s.pillar.clear(); // walked off it: it stays, like a player's
+        }
+        if (!walking) {
+            if (fall(p)) return false;
+            if (atGoal(w, fx, fy, fz, t, point, radius)) {
+                s.path = null;
+                s.fails = 0;
+                if (t != null && ticks % 4 == 0) { Location l = p.body.getLocation(); face(l, look); p.body.teleport(l); }
+                return true;
+            }
+            if (searches >= c().getInt("path-searches-per-tick", 4)) return false; // wait a tick, spread the work
+            searches++;
+            List<Long> path = search(w, fx, fy, fz, t, point, radius, dig);
+            if (path == null || path.isEmpty()) {
+                Location to = findStand(w, ref, t, point, radius, 4);
+                if (t != null && dig != null && t.getY() > fy + 2) { // too high: get under it, then pillar up with dirt
+                    double hx = t.getX() + 0.5 - cur.getX(), hz = t.getZ() + 0.5 - cur.getZ();
+                    if (hx * hx + hz * hz <= 9) { if (pillarUp(p, s)) return false; }
+                    else {
+                        List<Long> near = search(w, fx, fy, fz, null, new Location(w, t.getX() + 0.5, fy, t.getZ() + 0.5), 2.5, null);
+                        if (near != null && !near.isEmpty()) { s.path = near; s.pi = 0; s.pathAge = 0; return false; }
+                    }
+                }
+                if (to != null && (t != null || cur.distanceSquared(to) > 36)) { pearlTo(p, to, look); return false; }
+                if (flyFallback && t != null) return fly(p, t.getLocation().add(0.5, 1, 0.5), look, speed);
+                if (++s.fails >= 3) s.giveUp = true;
+                return false;
+            }
+            s.path = path;
+            s.pi = 0;
+            s.pathAge = 0;
+        }
+        if (++s.pathAge > 300) { s.path = null; return false; } // look again now and then
+        long nk = s.path.get(s.pi);
+        int nx = px(nk), ny = py(nk), nz = pz(nk);
+        // break what is in the way first (only on dig jobs)
+        for (int yy = ny; yy <= Math.max(ny + 1, fy + 1); yy++) if (!clearStep(p, s, w.getBlockAt(nx, yy, nz), dig)) return false;
+        if (ny > fy && !clearStep(p, s, w.getBlockAt(fx, fy + 2, fz), dig)) return false;
+        // walk the step
+        Location to = new Location(w, nx + 0.5, ny, nz + 0.5);
+        double dx = to.getX() - cur.getX(), dz = to.getZ() - cur.getZ(), hd = Math.sqrt(dx * dx + dz * dz);
+        double y = cur.getY();
+        if (ny > y + 0.01) y = Math.min(ny, y + 0.42);                       // jump up a block
+        else if (ny < y - 0.01 && hd < 0.45) y = Math.max(ny, y - 0.6);      // step off the edge, then fall
+        double step = Math.min(hd, speed);
+        Location nl = cur.clone();
+        if (hd > 0.001) nl.add(dx / hd * step, 0, dz / hd * step);
+        nl.setY(y);
+        if (hd > 0.05) face(nl, nl.toVector().add(new Vector(dx, 0, dz).normalize().multiply(4)).add(new Vector(0, 1.5, 0)));
+        p.body.teleport(nl);
+        if (hd <= speed + 0.001 && Math.abs(y - ny) < 0.01) { s.pi++; if (s.pi >= s.path.size()) s.path = null; }
+        return false;
+    }
+
+    /** Jump and put a dirt block under your feet (a player's "nerd pole"). true = did a step. */
+    private boolean pillarUp(NullRod.Pair p, WS s) {
+        Location l = p.body.getLocation();
+        World w = l.getWorld();
+        int x = l.getBlockX(), y = (int) Math.floor(l.getY() + 0.01), z = l.getBlockZ();
+        Block feet = w.getBlockAt(x, y, z);
+        if (!open(feet) || feet.isLiquid() || !open(w.getBlockAt(x, y + 1, z)) || !open(w.getBlockAt(x, y + 2, z)) || !standable(w, x, y, z)) return false;
+        if (s.delay > 0) { s.delay--; return true; }
+        if (p.body.getEquipment().getItemInMainHand().getType() != Material.DIRT) p.body.getEquipment().setItemInMainHand(new ItemStack(Material.DIRT));
+        p.body.swingMainHand();
+        l.setY(y + 1);
+        p.body.teleport(l);
+        feet.setType(Material.DIRT, true);
+        s.pillar.push(feet);
+        w.playSound(feet.getLocation(), Sound.BLOCK_GRAVEL_PLACE, 1f, 0.8f);
+        s.delay = 4;
+        s.fails = 0;
+        return true;
+    }
+
+    /** One block on the walking path: free = true; solid = break it (dig jobs) or give up the path. */
+    private boolean clearStep(NullRod.Pair p, WS s, Block b, Job dig) {
+        if (open(b)) return true;
+        if (dig == null || !digAllowed(dig, b)) { s.path = null; return false; }
+        if (mine(p, s, b, toolFor(b.getType(), Kind.DIG))) {
+            List<ItemStack> drops = new ArrayList<>(b.getDrops(toolFor(b.getType(), Kind.DIG), p.body));
+            BlockData bd = b.getBlockData();
+            Location fx = b.getLocation().add(0.5, 0.5, 0.5);
+            b.getWorld().spawnParticle(Particle.BLOCK, fx, 14, 0.3, 0.3, 0.3, bd);
+            b.getWorld().playSound(fx, bd.getSoundGroup().getBreakSound(), 0.8f, 1f);
+            b.setType(Material.AIR, true);
+            store(dig, drops);
+            return true;
+        }
+        return false;
+    }
+
+    // ================================================================ breaking like a player
+
+    /** How much of the block one tick of mining does (1.0 = broken), like a player with this tool. */
+    private double perTick(Block b, ItemStack tool) {
+        float h = b.getType().getHardness();
+        if (h <= 0) return 1;
+        double speed;
+        try { speed = b.getDestroySpeed(tool, false); }
+        catch (Throwable e) { speed = b.isPreferredTool(tool) ? 9 : 1; }
+        int eff = c().getInt("tool-efficiency", 0);
+        if (speed > 1 && eff > 0) speed += eff * eff + 1;
+        boolean harvest = !b.getBlockData().requiresCorrectToolForDrops() || b.isPreferredTool(tool);
+        return speed / h / (harvest ? 30.0 : 100.0) * c().getDouble("break-speed", 1.0);
+    }
+
+    /** Hit the block once this tick: arm swings, hit sounds, cracks grow. true = broken now (caller removes it). */
+    private boolean mine(NullRod.Pair p, WS s, Block b, ItemStack tool) {
+        s.minedTick = ticks;
+        if (s.delay > 0) { s.delay--; return false; }
+        if (!b.equals(s.mining)) {
+            if (s.mining != null) crack(p, s.mining, 0f);
+            s.mining = b;
+            s.prog = 0;
+            s.mineT = 0;
+            if (p.body.getEquipment().getItemInMainHand().getType() != tool.getType()) p.body.getEquipment().setItemInMainHand(tool.clone());
+            Location l = p.body.getLocation();
+            face(l, b.getLocation().add(0.5, 0.5, 0.5).toVector());
+            p.body.teleport(l);
+        }
+        s.prog += perTick(b, tool);
+        if (s.mineT++ % 4 == 0) {
+            p.body.swingMainHand();
+            Location fx = b.getLocation().add(0.5, 0.5, 0.5);
+            b.getWorld().playSound(fx, b.getBlockData().getSoundGroup().getHitSound(), 0.25f, 0.5f);
+        }
+        if (s.prog >= 1) {
+            crack(p, b, 0f);
+            s.mining = null;
+            s.prog = 0;
+            s.delay = c().getInt("break-delay-ticks", 5); // players wait 5 ticks between blocks too
+            return true;
+        }
+        crack(p, b, (float) Math.min(0.99, s.prog));
+        return false;
+    }
+
+    /** Show the breaking cracks to everyone near (0 = remove them). */
+    private static void crack(NullRod.Pair p, Block b, float prog) {
+        Location l = b.getLocation();
+        for (Player pl : l.getWorld().getPlayers()) {
+            if (pl.getLocation().distanceSquared(l) > 48 * 48) continue;
+            try { pl.sendBlockDamage(l, prog, p.body.getEntityId()); } catch (Throwable ignored) { }
+        }
+    }
     // ================================================================ finding blocks
 
     private static long key(int x, int y, int z) {
@@ -751,10 +1173,14 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             if (show != null && p.body.getEquipment().getItemInMainHand().getType() != show.getType()) p.body.getEquipment().setItemInMainHand(show);
         }
         Block b = at(j, s.entry);
-        if (!move(p, b.getLocation().add(0.5, 1, 0.5), b.getLocation().add(0.5, 0.5, 0.5).toVector(), c().getDouble("speed", 0.6))) return;
-        if (s.breakT < 0) s.breakT = Math.max(1, s.phase == 0 ? c().getInt("break-ticks", 4) : c().getInt("place-ticks", 2));
-        if (s.breakT % 2 == 0) p.body.swingMainHand();
-        if (--s.breakT > 0) return;
+        if (!go(p, s, b, null, 0, null, true, walk())) return;
+        if (s.phase == 0) {
+            if (!b.isLiquid() && !b.getType().isAir() && !mine(p, s, b, toolFor(b.getType(), Kind.DIG))) return; // break it like a player
+        } else {
+            if (s.breakT < 0) s.breakT = Math.max(1, c().getInt("place-ticks", 4));
+            if (s.breakT % 2 == 0) p.body.swingMainHand();
+            if (--s.breakT > 0) return;
+        }
         int e = s.entry;
         s.entry = -1;
         j.inFlight--;
@@ -1139,7 +1565,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         Vector side = p.body.getLocation().toVector().subtract(el.toVector()).setY(0);
         if (side.lengthSquared() < 0.01) side = new Vector(1, 0, 0);
         Location goal = el.clone().add(side.normalize().multiply(1.5));
-        move(p, goal, e.getEyeLocation().toVector(), c().getDouble("speed", 0.6) * 1.5);
+        go(p, s, null, goal, 1.8, null, false, walk() * 1.3);
+        if (s.giveUp) { s.giveUp = false; hunted.remove(e.getUniqueId()); s.prey = null; return; }
         if (p.body.getLocation().distanceSquared(el) > 3.5 * 3.5 || s.chase % 8 != 0) return;
         p.body.swingMainHand();
         e.damage(c().getDouble("gather.mob-damage", 20.0), p.body);
@@ -1179,12 +1606,12 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             if (p.body.getEquipment().getItemInMainHand().getType() != t.getType()) p.body.getEquipment().setItemInMainHand(t.clone());
         }
         Block b = s.target;
-        Location goal = Crafter.isLog(b.getType()) ? stand(j, b, p.body.getLocation()) : b.getLocation().add(0.5, 1, 0.5);
-        if (!Crafter.isLog(b.getType())) goal = b.getLocation().add(0.5, 1, 0.5);
-        if (!move(p, goal, b.getLocation().add(0.5, 0.5, 0.5).toVector(), c().getDouble("speed", 0.6))) return;
-        if (s.breakT < 0) s.breakT = Math.max(1, c().getInt("break-ticks", 4));
-        if (s.breakT % 2 == 0) p.body.swingMainHand();
-        if (--s.breakT > 0) return;
+        if (!j.sources.contains(b.getType())) { s.target = null; return; }
+        if (!go(p, s, b, null, 0, j, false, walk())) {
+            if (s.giveUp) { s.giveUp = false; s.target = null; }
+            return;
+        }
+        if (!mine(p, s, b, toolFor(b.getType(), Kind.DIG))) return;
         s.target = null;
         Material bt = b.getType();
         if (!j.sources.contains(bt)) return;
@@ -1524,7 +1951,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         Job j = jobs.remove(owner);
         if (j == null) return;
         dismissGatherers(j);
-        for (long k : j.chunks) j.world.removePluginChunkTicket((int) (k >> 32), (int) k, plugin);
+        Set<Long> near = workerChunks.getOrDefault(j.world.getUID(), Set.of());
+        for (long k : j.chunks) if (!near.contains(k)) j.world.removePluginChunkTicket((int) (k >> 32), (int) k, plugin);
         if (reAddOtherTickets != null) reAddOtherTickets.run(); // /chunkload areas keep their tickets
         forgetPrey(j);
         for (var en : ws.entrySet()) if (en.getKey().owner.equals(owner)) { en.getValue().target = null; en.getValue().item = null; en.getValue().entry = -1; en.getValue().prey = null; }

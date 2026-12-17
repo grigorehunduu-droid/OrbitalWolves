@@ -54,6 +54,17 @@ final class ChunkLoader implements CommandExecutor, TabCompleter {
         plugin.saveConfig();
     }
 
+    /** True if a /chunkload area or the pearl trap needs this chunk (so other code must not drop its ticket). */
+    static boolean kept(OrbitalWolves plugin, World w, int x, int z) {
+        for (String s : plugin.getConfig().getStringList("chunk-loaders")) {
+            Spot sp = Spot.parse(s);
+            if (sp != null && sp.contains(w.getName(), x, z)) return true;
+        }
+        var t = plugin.getConfig().getConfigurationSection("pearl-trap");
+        return t != null && w.getName().equals(t.getString("world", "world"))
+                && ((int) Math.floor(t.getDouble("x")) >> 4) == x && ((int) Math.floor(t.getDouble("z")) >> 4) == z;
+    }
+
     /** Every chunk gets its own ticket, so the whole square fully runs (mobs, villagers, redstone). */
     void addAll() {
         int n = 0;
