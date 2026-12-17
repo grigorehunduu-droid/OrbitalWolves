@@ -279,8 +279,8 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         m.displayName(Component.text("Null Assassin Rod", NamedTextColor.RED, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
         m.lore(List.of(
                 Component.text("Right-click: a pack of " + asn().getInt("pack-size", 35) + " Null Assassins", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
-                Component.text("appears around where you look.", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
-                Component.text("Swords, cobwebs, totems. Pure PvP.", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false),
+                Component.text("comes to you and guards you.", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("Then /nas kill <player> sends them out.", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false),
                 Component.text("Sneak + right-click: send them away", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false)));
         m.setEnchantmentGlintOverride(true);
         m.setUnbreakable(true);
@@ -312,8 +312,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         long now = System.currentTimeMillis(), wait = cooldown.getOrDefault(cdKey, 0L) - now;
         if (wait > 0) { p.sendActionBar(Component.text("Assassin Rod recharging: " + (wait / 1000 + 1) + "s", NamedTextColor.RED)); return; }
         cooldown.put(cdKey, now + asn().getInt("cooldown-seconds", 60) * 1000L);
-        Block tb = p.getTargetBlockExact(cfg().getInt("target-range", 300), FluidCollisionMode.NEVER);
-        Location center = tb != null ? tb.getLocation().add(0.5, 1, 0.5) : p.getLocation();
+        Location center = p.getLocation(); // they come to you first; /nassassin kill sends them out
         int n = asn().getInt("pack-size", 35);
         World w = center.getWorld();
         w.playSound(center, Sound.ENTITY_EVOKER_PREPARE_SUMMON, 2f, 0.6f);
@@ -325,7 +324,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             w.spawnParticle(Particle.DUST, l.clone().add(0, 1, 0), 20, 0.3, 0.8, 0.3, 0, new Particle.DustOptions(org.bukkit.Color.RED, 1.4f));
             spawnAssassin(p, l, i);
         }
-        p.sendActionBar(Component.text("The Null Assassins have arrived.", NamedTextColor.RED));
+        p.sendActionBar(Component.text("The Null Assassins are here. Send them with /nas kill <player>", NamedTextColor.RED));
     }
 
     /** Name like _gapbey7b_ : underscore, 8 random letters/digits, underscore. */
