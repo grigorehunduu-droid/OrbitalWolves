@@ -167,6 +167,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
                 Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1);
         Pair p = spawn(owner, l, profile.build(), name, new ItemStack[]{null, null, null, null, pick});
         p.worker = true;
+        p.body.setCollidable(false); // workers walk through each other (100+ in one pit would jam)
         p.noBite = true;
         p.manual = true;
         p.dropGear = false;

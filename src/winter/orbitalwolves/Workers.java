@@ -81,6 +81,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         int cx, cy, cz;
         boolean scanDone;
         final ArrayDeque<Block> queue = new ArrayDeque<>();
+        int scanLeft; // blocks the scan may still check this tick (shared by the whole crew)
+        int scanTick = -1;
         final Set<Long> queued = new HashSet<>();
         final Set<UUID> claimedItems = new HashSet<>();
         List<Item> items = new ArrayList<>();
@@ -487,7 +489,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
 
     private void work(NullRod.Pair p, WS s, Job j, Player o, int i, int n) {
         if (s.target == null) {
-            s.target = next(j);
+            s.target = next(j, p.body.getLocation());
             s.breakT = -1;
             if (s.target == null) { if (j.scanDone) follow(p, o, i, n); return; }
             holdTool(p, toolFor(s.target.getType(), j.kind));
@@ -1023,14 +1025,39 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             j.cx = j.x2 - j.edge + 1;
     }
 
-    private Block next(Job j) {
-        while (!j.queue.isEmpty()) {
-            Block b = j.queue.poll();
-            if (stillValid(j, b)) return b;
+    /**
+     * The next block for this worker: the closest one still to do (top layer first on dig jobs), so 100+ workers
+     * each take the block next to them instead of all running across the area for the next one in the list.
+     */
+    private Block next(Job j, Location near) {
+        if (j.scanTick != ticks) { j.scanTick = ticks; j.scanLeft = c().getInt("scan-per-tick", 6000); }
+        int want = Math.max(16, c().getInt("lookahead-blocks", 600));
+        while (j.queue.size() < want && !j.scanDone && j.scanLeft > 0) {
+            Block b = scanOne(j);
+            if (b == null) break;
+            j.queue.add(b);
         }
-        int budget = c().getInt("scan-per-tick", 6000);
+        boolean topFirst = j.kind == Kind.DIG || j.kind == Kind.TRENCH;
+        int top = Integer.MIN_VALUE;
+        if (topFirst) for (Block b : j.queue) top = Math.max(top, b.getY());
+        Block best = null;
+        double bd = Double.MAX_VALUE;
+        for (var it = j.queue.iterator(); it.hasNext(); ) {
+            Block b = it.next();
+            if (!stillValid(j, b)) { it.remove(); continue; }
+            double dx = b.getX() + 0.5 - near.getX(), dy = b.getY() + 0.5 - near.getY(), dz = b.getZ() + 0.5 - near.getZ();
+            double d = dx * dx + dy * dy * 0.5 + dz * dz;
+            if (topFirst) d += (top - b.getY()) * 400.0; // finish the layer above first (nothing falls on anyone)
+            if (d < bd) { bd = d; best = b; }
+        }
+        if (best != null) j.queue.remove(best);
+        return best;
+    }
+
+    /** Scan on through the job area for one more block to do (null = nothing found this tick). */
+    private Block scanOne(Job j) {
         boolean liquids = c().getBoolean("remove-liquids", true);
-        while (!j.scanDone && budget-- > 0) {
+        while (!j.scanDone && j.scanLeft-- > 0) {
             int x = j.cx, y = j.cy, z = j.cz;
             if (!j.world.isChunkLoaded(x >> 4, z >> 4)) { j.world.getChunkAtAsync(x >> 4, z >> 4); return null; }
             advance(j);

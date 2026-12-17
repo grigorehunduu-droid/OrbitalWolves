@@ -970,12 +970,14 @@ final class SquadAI implements Listener {
         if (attacker instanceof Player pl && (pl.getGameMode() == GameMode.CREATIVE || pl.getGameMode() == GameMode.SPECTATOR)) return;
         long now = System.currentTimeMillis();
         for (NullRod.Pair o : rod.workersOf(w.owner)) {
-            if (!o.body.getWorld().equals(w.body.getWorld()) || o.body.getLocation().distanceSquared(w.body.getLocation()) > 16 * 16) continue;
-            o.defendUntil = now + 20_000;
+            double r = cfg().getDouble("worker-defense-radius", 6);
+            if (!o.body.getWorld().equals(w.body.getWorld()) || o.body.getLocation().distanceSquared(w.body.getLocation()) > r * r) continue;
+            o.defendUntil = now + cfg().getInt("worker-defense-seconds", 8) * 1000L;
             o.defendTarget = attacker.getUniqueId();
         }
         Player owner = Bukkit.getPlayer(w.owner);
         if (owner == null || !cfg().getBoolean("backup.enabled", true)) return;
+        if (!(attacker instanceof Player) && cfg().getBoolean("backup.players-only", true)) return; // a zombie is not worth a legion
         if (now < backupCd.getOrDefault(w.owner, 0L)) return;
         for (NullRod.Pair p : all.keySet()) if (attacker.getUniqueId().equals(p.backupFor)) return; // already coming
         backupCd.put(w.owner, now + cfg().getInt("backup.cooldown-seconds", 30) * 1000L);
@@ -988,7 +990,7 @@ final class SquadAI implements Listener {
             if (w.defendUntil == 0) continue;
             Entity e = w.defendTarget == null ? null : Bukkit.getEntity(w.defendTarget);
             if (now > w.defendUntil || !(e instanceof LivingEntity t) || t.isDead() || !t.getWorld().equals(w.body.getWorld())
-                    || t.getLocation().distanceSquared(w.body.getLocation()) > 24 * 24) {
+                    || t.getLocation().distanceSquared(w.body.getLocation()) > 12 * 12) { // ran off: back to work
                 w.defendUntil = 0; w.defendTarget = null; // back to work
                 continue;
             }
