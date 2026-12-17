@@ -89,12 +89,16 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         boolean assassin = false;  // a Null Assassin (pack of 35, sword PvP AI)
         double damage = -1;        // -1 = use config damage
         long expireAt = 0;         // 0 = stays until killed
+        long defendUntil = 0;      // a Worker fighting back (its job waits)
+        UUID defendTarget;
+        UUID backupFor;            // a backup Null: leaves when this attacker is dead or gone
         Pair(Wolf brain, Mannequin body, UUID owner) { this.brain = brain; this.body = body; this.owner = owner; }
     }
 
     private final OrbitalWolves plugin;
     private final NamespacedKey rodKey, sizeKey, pearlKey, commanderKey, royalKey, royalGivenKey, supremeKey, wraithKey;
     final SupremeAI supremeAI;
+    final SquadAI squad;
     private final Map<UUID, Pair> byBrain = new HashMap<>();
     private final Map<UUID, Pair> byBody = new HashMap<>();
     private final Map<UUID, Long> cooldown = new HashMap<>();
@@ -111,13 +115,22 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         this.wraithKey = new NamespacedKey(plugin, "wraith_rod");
         Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 1L, 1L);
         this.supremeAI = new SupremeAI(plugin, this);
+        this.squad = new SquadAI(plugin, this);
     }
 
     Pair pairOfBody(UUID id) { return byBody.get(id); }
 
     List<Pair> allWorkers() {
         List<Pair> out = new ArrayList<>();
-        for (Pair p : byBrain.values()) if (p.worker) out.add(p);
+        long now = System.currentTimeMillis();
+        for (Pair p : byBrain.values()) if (p.worker && p.defendUntil < now) out.add(p); // fighting workers skip their job
+        return out;
+    }
+
+    /** Every Worker Null, including ones busy fighting back. */
+    List<Pair> workersOfAll() {
+        List<Pair> out = new ArrayList<>();
+        for (Pair p : byBrain.values()) if (p.worker && p.body.isValid()) out.add(p);
         return out;
     }
 
@@ -148,7 +161,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         p.manual = true;
         p.dropGear = false;
         try { p.body.setDescription(Component.text("Worker Null", NamedTextColor.GRAY)); } catch (Throwable ignored) { }
-        if (plugin.getConfig().getBoolean("workers.invulnerable", true)) p.body.setInvulnerable(true);
+        // workers.invulnerable: damage is cancelled in onDamage (not setInvulnerable, so we still see who hits them)
         p.brain.setInvulnerable(true);
         p.brain.setAware(false); // the worker AI moves him, not the wolf brain
         return p;
@@ -457,7 +470,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         return p;
     }
 
-    private ConfigurationSection cfg() {
+    ConfigurationSection cfg() {
         ConfigurationSection c = plugin.getConfig().getConfigurationSection("null-rod");
         return c != null ? c : plugin.getConfig().createSection("null-rod");
     }
@@ -505,7 +518,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         return it;
     }
 
-    private boolean isRoyalRod(ItemStack it) {
+    boolean isRoyalRod(ItemStack it) {
         return it != null && it.hasItemMeta() && it.getItemMeta().getPersistentDataContainer().has(royalKey, PersistentDataType.BYTE);
     }
 
@@ -580,7 +593,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         return it;
     }
 
-    private boolean isRod(ItemStack it) {
+    boolean isRod(ItemStack it) {
         return it != null && it.hasItemMeta() && it.getItemMeta().getPersistentDataContainer().has(rodKey, PersistentDataType.BYTE);
     }
 
@@ -690,16 +703,52 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             summonSupremeAt(owner, l);
             return;
         }
+        Pair made;
         if (isCommander) {
             w.playSound(l, Sound.ITEM_MACE_SMASH_GROUND_HEAVY, 2f, 0.6f);
             w.spawnParticle(Particle.EXPLOSION, l.clone().add(0, 0.5, 0), 3, 0.5, 0.2, 0.5, 0);
-            summonCommanderAt(owner, l, royal);
+            made = summonCommanderAt(owner, l, royal);
         } else {
-            summonNullAt(owner, l, royal);
+            made = summonNullAt(owner, l, royal);
+        }
+        String bk = pearl.getPersistentDataContainer().get(backupKey(), PersistentDataType.STRING);
+        if (made != null && bk != null) { // backup for a Worker: hunt the attacker, then leave
+            made.backupFor = UUID.fromString(bk);
+            made.expireAt = System.currentTimeMillis() + squad.cfg().getInt("backup.max-seconds", 120) * 1000L;
+            if (Bukkit.getEntity(made.backupFor) instanceof LivingEntity le) made.brain.setTarget(le);
         }
     }
 
     Pair summonCommanderAt(Player owner, Location l) { return summonCommanderAt(owner, l, false); }
+
+    private NamespacedKey backupKey() { return new NamespacedKey(plugin, "null_backup"); }
+
+    /** A mini legion (Nulls + 1 Commander) rains down around someone who attacked a Worker. */
+    void rainBackup(Player owner, LivingEntity attacker, int n, boolean withCommander) {
+        Location center = attacker.getLocation();
+        World w = center.getWorld();
+        double spread = 2 + Math.sqrt(n);
+        double top = Math.min(center.getY() + cfg().getDouble("pearl-height", 40), w.getMaxHeight() - 2);
+        w.playSound(center, Sound.BLOCK_BEACON_ACTIVATE, 2f, 0.5f);
+        for (double y = center.getY(); y < top; y += 1.5)
+            w.spawnParticle(Particle.REVERSE_PORTAL, center.getX(), y, center.getZ(), 4, 0.1, 0.1, 0.1, 0.01);
+        int total = n + (withCommander ? 1 : 0);
+        for (int i = 0; i < total; i++) {
+            boolean isCommander = withCommander && i == 0;
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                ThreadLocalRandom r = ThreadLocalRandom.current();
+                Location c = attacker.isValid() ? attacker.getLocation() : center;
+                double ang = r.nextDouble(Math.PI * 2), dist = 2 + Math.sqrt(r.nextDouble()) * spread;
+                Location from = new Location(w, c.getX() + Math.cos(ang) * dist, top, c.getZ() + Math.sin(ang) * dist);
+                w.spawn(from, EnderPearl.class, pearl -> {
+                    pearl.setVelocity(new Vector(0, -1.6, 0));
+                    pearl.getPersistentDataContainer().set(pearlKey, PersistentDataType.STRING, owner.getUniqueId().toString());
+                    pearl.getPersistentDataContainer().set(backupKey(), PersistentDataType.STRING, attacker.getUniqueId().toString());
+                    if (isCommander) pearl.getPersistentDataContainer().set(commanderKey, PersistentDataType.BYTE, (byte) 1);
+                });
+            }, 10L + i * 2L);
+        }
+    }
 
     /** The legion's leader: max netherite + max mace, tougher. Nulls: underscore name. Royal Guards: a Captain with a normal name. */
     Pair summonCommanderAt(Player owner, Location l, boolean royal) {
@@ -743,6 +792,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             eq.setLeggings(trim(eq.getLeggings(), mat, pat));
             eq.setBoots(trim(eq.getBoots(), mat, pat));
         }
+        squad.add(p);
         return p;
     }
 
@@ -848,6 +898,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             makeRoyal(p, "Royal Guard");
             p.damage = rg().getDouble("damage", 16.0);
         }
+        squad.add(p);
         return p;
     }
 
@@ -1038,6 +1089,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
         Pair asBody = byBody.get(victim.getUniqueId());
         if (asBody != null) {
+            if (asBody.worker && plugin.getConfig().getBoolean("workers.invulnerable", true)) { e.setCancelled(true); return; }
             switch (e.getCause()) {
                 case SUFFOCATION, FALL, CRAMMING, DROWNING -> { e.setCancelled(true); return; }
                 default -> { }
@@ -1084,6 +1136,11 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
     @Override
     public boolean onCommand(CommandSender s, Command cmd, String label, String[] a) {
+        if (a.length > 0 && SquadAI.ORDERS.contains(a[0].toLowerCase())) {
+            if (!(s instanceof Player p)) { s.sendMessage("§cPlayers only."); return true; }
+            squad.order(p, a);
+            return true;
+        }
         if (a.length > 0 && a[0].equalsIgnoreCase("clear")) {
             s.sendMessage("§5Removed " + dismiss(null) + " fake player(s).");
             return true;
@@ -1119,7 +1176,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     @Override
     public List<String> onTabComplete(CommandSender s, Command cmd, String label, String[] a) {
         List<String> out = new ArrayList<>();
-        if (a.length == 1) { out.addAll(sizes().keySet()); out.add("all"); out.add("clear"); out.add("supreme"); }
+        if (a.length == 1) { out.addAll(sizes().keySet()); out.add("all"); out.add("clear"); out.add("supreme"); out.addAll(SquadAI.ORDERS); }
         if (a.length <= 2) for (Player p : Bukkit.getOnlinePlayers()) out.add(p.getName());
         String last = a.length == 0 ? "" : a[a.length - 1].toLowerCase();
         out.removeIf(x -> !x.toLowerCase().startsWith(last));

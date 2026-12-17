@@ -136,6 +136,45 @@ null-rod:
       homing-damage: 3.0
       ghost-seconds: 6
       tell-owner: true          # action bar: "Supreme Commander used: ..."
+  # Smart squads for normal Nulls and Royal Guards
+  squad:
+    enabled: true
+    roles: {sword: 0.6, shield: 0.15, archer: 0.2}   # share of each job in a legion
+    medic: true               # 1 medic per legion (legions of 4+)
+    max-close: 6              # how many fight up close at once; the rest wait in a ring and swap in
+    ring: 2.3
+    outer-ring: 5.5
+    hit-cooldown-ticks: 12
+    crit-multiplier: 1.0      # damage x this on crit hits (damage itself is null-rod.damage)
+    shield-block-chance: 0.75
+    arrow-damage: 6.0
+    shoot-cooldown-ticks: 28
+    heal-amount: 8.0          # medic heal (half on you)
+    heal-cooldown-ticks: 60
+    retreat-below: 0.3        # under 30% health: step back and heal
+    gapple-cooldown-seconds: 30
+    pearl-distance: 20
+    pearl-cooldown-seconds: 10
+    help-radius: 24           # soldiers this close join a packmate's fight
+    formation-width: 4        # soldiers per row when following you
+    formation-spacing: 1.7
+    build-up: true            # pillar up to enemies on towers (blocks stay)
+    dig-down: true            # dig down to enemies in holes (blocks are broken for good)
+    break-walls: true         # break through walls when they can't reach
+    build-block: COBBLESTONE
+    leap-cooldown-seconds: 7  # Commander leap-smash
+    smash-damage: 14.0
+    commander-death-weak-seconds: 10
+    bodyguards: 3             # Royal Guards that always stay right next to the king
+    bodyguard-intercept-chance: 0.4
+    worker-defense: true      # Workers fight back when hit
+    worker-damage: 7.0
+    backup:                   # a mini legion comes to help attacked Workers, then leaves
+      enabled: true
+      nulls: 12
+      commander: true
+      cooldown-seconds: 30
+      max-seconds: 120
   # Rod sizes: name -> how many Nulls one right-click rains down. Give with /nullrod <size>.
   sizes:
     small: 3

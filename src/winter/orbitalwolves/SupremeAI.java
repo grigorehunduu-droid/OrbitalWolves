@@ -183,6 +183,24 @@ final class SupremeAI implements Listener {
         }
     }
 
+    /** The general's orders: what the owner's Supreme Commander is fighting right now (null = nothing). */
+    LivingEntity generalTarget(UUID owner) {
+        for (Map.Entry<NullRod.Pair, St> en : all.entrySet())
+            if (en.getKey().supreme && en.getKey().owner.equals(owner) && en.getKey().body.isValid()) return target(en.getKey());
+        return null;
+    }
+
+    /** Is the owner's Supreme diving onto t right now? (soldiers make room) */
+    boolean divingOn(UUID owner, LivingEntity t) {
+        for (Map.Entry<NullRod.Pair, St> en : all.entrySet()) {
+            NullRod.Pair p = en.getKey();
+            if (!p.supreme || !p.owner.equals(owner)) continue;
+            Mode m = en.getValue().mode;
+            if ((m == Mode.ASCEND || m == Mode.DIVE) && target(p) == t) return true;
+        }
+        return false;
+    }
+
     private LivingEntity target(NullRod.Pair p) {
         St st = all.get(p);
         if (st != null && st.contract != null) { // assassin: only the contract, from any distance
@@ -554,7 +572,7 @@ final class SupremeAI implements Listener {
     }
 
     /** Can the target take damage right now? (Players/mobs ignore weaker hits for half a second after being hit.) */
-    private static boolean hittable(LivingEntity t) {
+    static boolean hittable(LivingEntity t) {
         return t.getNoDamageTicks() <= t.getMaximumNoDamageTicks() / 2;
     }
 
@@ -796,7 +814,7 @@ final class SupremeAI implements Listener {
     }
 
     /** Standing spot at this x/z: the surface (or, in the Nether, the closest open floor to refY). */
-    private static Location ground(Location l, double refY) {
+    static Location ground(Location l, double refY) {
         World w = l.getWorld();
         if (w.getEnvironment() != World.Environment.NETHER) {
             l.setY(w.getHighestBlockYAt(l, org.bukkit.HeightMap.MOTION_BLOCKING_NO_LEAVES) + 1);
@@ -813,7 +831,7 @@ final class SupremeAI implements Listener {
     }
 
     /** Next standing spot when running: step up 1, or down up to 6. Null = a wall is in the way. */
-    private static Location step(Location n, double y) {
+    static Location step(Location n, double y) {
         for (int dy = 1; dy >= -6; dy--) {
             Location x = n.clone();
             x.setY(Math.floor(y) + dy);
@@ -1383,12 +1401,12 @@ final class SupremeAI implements Listener {
 
     // ---------------------------------------------------------------- helpers
 
-    private static double maxHp(NullRod.Pair p) {
+    static double maxHp(NullRod.Pair p) {
         var a = p.body.getAttribute(Attribute.MAX_HEALTH);
         return a != null ? a.getValue() : 20;
     }
 
-    private static boolean free(Location l) {
+    static boolean free(Location l) {
         return l.getBlock().isPassable() && l.clone().add(0, 1, 0).getBlock().isPassable();
     }
 
@@ -1397,7 +1415,7 @@ final class SupremeAI implements Listener {
         return true;
     }
 
-    private static void face(Location l, Vector dir) {
+    static void face(Location l, Vector dir) {
         if (dir.lengthSquared() < 0.0001) return;
         l.setDirection(dir);
     }
