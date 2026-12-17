@@ -92,9 +92,10 @@ weapons:
 
 # Royal Guard Rod: the king's version of the Null Rod. Kings (orbitalwolves.royalguard.receive) get it once, automatically.
 # Guards look like normal players (normal skins, real-looking names, "Royal Guard" under the name),
-# wear max netherite, and protect the king like tamed wolves. They never attack on sight.
+# wear full max diamond, and protect the king like tamed wolves. They never attack on sight.
 royal-guard:
   count: 4                # guards per use
+  damage: 16.0           # one hit = diamond sword + Sharpness V + Strength II
   max-alive: 10           # most guards (captain included) one king can have at once
   cooldown-seconds: 30
   drop-gear: false        # false = guards drop nothing, so nobody can farm free netherite from them

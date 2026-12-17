@@ -327,7 +327,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
         ItemStack mace = gear(Material.MACE, Enchantment.DENSITY, 5, Enchantment.BREACH, 4, Enchantment.WIND_BURST, 3,
                 Enchantment.FIRE_ASPECT, 2, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1);
-        Pair p = spawn(owner, l, profile.build(), name, null);
+        Pair p = spawn(owner, l, profile.build(), name, royal ? royalGear() : null);
         p.commander = true;
         if (royal) makeRoyal(p, "Royal Guard Captain");
         p.damage = c != null ? c.getDouble("damage", 24.0) : 24.0;
@@ -451,9 +451,26 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
         if (tex != null && !tex.isBlank())
             profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
-        Pair p = spawn(owner, l, profile.build(), name, null);
-        if (royal) makeRoyal(p, "Royal Guard");
+        Pair p = spawn(owner, l, profile.build(), name, royal ? royalGear() : null);
+        if (royal) {
+            makeRoyal(p, "Royal Guard");
+            p.damage = rg().getDouble("damage", 16.0);
+        }
         return p;
+    }
+
+    /** Royal Guards: full max-enchanted diamond (helmet, chest, legs, boots, sword). */
+    private static ItemStack[] royalGear() {
+        return new ItemStack[]{
+                gear(Material.DIAMOND_HELMET, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3,
+                        Enchantment.MENDING, 1, Enchantment.RESPIRATION, 3, Enchantment.AQUA_AFFINITY, 1),
+                gear(Material.DIAMOND_CHESTPLATE, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1),
+                gear(Material.DIAMOND_LEGGINGS, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3,
+                        Enchantment.MENDING, 1, Enchantment.SWIFT_SNEAK, 3),
+                gear(Material.DIAMOND_BOOTS, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3,
+                        Enchantment.MENDING, 1, Enchantment.FEATHER_FALLING, 4, Enchantment.DEPTH_STRIDER, 3),
+                gear(Material.DIAMOND_SWORD, Enchantment.SHARPNESS, 5, Enchantment.FIRE_ASPECT, 2,
+                        Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1, Enchantment.LOOTING, 3, Enchantment.SWEEPING_EDGE, 3)};
     }
 
     /** gear = helmet, chest, legs, boots, hand (null = full max netherite). */
