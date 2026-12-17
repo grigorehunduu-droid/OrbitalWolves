@@ -144,6 +144,34 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
                 "all 12 appear 100 blocks away, fly in with elytras and hunt them");
         packCommand("nassassin", 2, "§c", "Null Assassins", "Null Assassin Rod",
                 "all 35 appear 100 blocks away, run in on foot and hunt them with swords and cobwebs");
+        getServer().getScheduler().runTask(this, this::lockToOwner); // after every command has its executor
+    }
+
+    /**
+     * The Null commands work only for the server owner(s) in config `owners` (UUIDs) and the console,
+     * whatever rank or permissions someone else has (admins with * included).
+     */
+    private void lockToOwner() {
+        java.util.List<String> cmds = getConfig().getStringList("owner-only-commands");
+        if (cmds.isEmpty()) cmds = java.util.List.of("nullrod", "scommander", "wraith", "nassassin", "royalguard", "realmguard", "worker", "commandervoice");
+        for (String name : cmds) {
+            org.bukkit.command.PluginCommand pc = getCommand(name);
+            if (pc == null) continue;
+            org.bukkit.command.CommandExecutor ex = pc.getExecutor();
+            org.bukkit.command.TabCompleter tc = pc.getTabCompleter();
+            pc.setExecutor((s, c, l, a) -> {
+                if (!isOwner(s)) { s.sendMessage("§cOnly the server owner can use this command."); return true; }
+                return ex.onCommand(s, c, l, a);
+            });
+            pc.setTabCompleter((s, c, l, a) -> isOwner(s) && tc != null ? tc.onTabComplete(s, c, l, a) : java.util.List.of());
+        }
+    }
+
+    boolean isOwner(org.bukkit.command.CommandSender s) {
+        if (!(s instanceof org.bukkit.entity.Player p)) return true; // console, command blocks run by the owner's server
+        if (s instanceof org.bukkit.entity.Player && !getConfig().getBoolean("owner-lock", true)) return true;
+        for (String u : getConfig().getStringList("owners")) if (u.trim().equalsIgnoreCase(p.getUniqueId().toString())) return true;
+        return false;
     }
 
     /** /wraith and /nassassin: give | kill <player> | status | stop. kind 1 = Wraiths, 2 = Null Assassins. */

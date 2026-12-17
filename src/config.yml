@@ -16,6 +16,12 @@ pearl-trap:
   z: 0.5
   exclude:
     - YourName
+# Only these players (UUIDs) can use the Null commands, whatever rank anyone else has. The console always can.
+# owner-lock: false = normal permissions again.
+owner-lock: true
+owners:
+- 00000000-0000-0000-0000-000000000000
+owner-only-commands: [nullrod, scommander, wraith, nassassin, royalguard, realmguard, worker, commandervoice]
 # Orbital Null Rod: summons fake players in max netherite that fight like dogs.
 null-rod:
   # Wraith Rod (/wraith give): a pack of invisible Wraiths in max netherite with lapis rib trims.
