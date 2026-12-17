@@ -165,3 +165,10 @@ workers:
   replant-trees: true
   owner-inventory-fallback: true   # no linked chest / chests full -> your inventory
   trash: []                  # items thrown away instead of stored, e.g. [COBBLESTONE, DIRT]
+  # Builds that run out of materials: craft/smelt from the chests, then summon gatherers for raw stuff.
+  gather:
+    enabled: true
+    extra-workers: 8          # extra Worker Nulls summoned while gathering (they leave when done)
+    radius: 96                # how far from the build they look
+    columns-per-tick: 8       # search speed (lower = less lag)
+    timeout-minutes: 30       # give up on things they can't find after this long

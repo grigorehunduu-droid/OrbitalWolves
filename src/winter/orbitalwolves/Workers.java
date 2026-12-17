@@ -96,6 +96,16 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         final List<Integer> waiting = new ArrayList<>();
         final Map<Material, Integer> missing = new LinkedHashMap<>();
         boolean needMats;
+        // gathering missing materials
+        boolean gathering;
+        Map<Material, Integer> raw = new LinkedHashMap<>(), cant = new LinkedHashMap<>();
+        Set<Material> sources = new HashSet<>();
+        final ArrayDeque<Block> gq = new ArrayDeque<>();
+        final Set<Long> gqueued = new HashSet<>();
+        final List<NullRod.Pair> temps = new ArrayList<>();
+        final Map<Long, int[]> tiles = new HashMap<>();
+        String lastNote;
+        int gatherTicks;
 
         Job(UUID owner, Kind kind, World w, int x1, int y1, int z1, int x2, int y2, int z2, int edge, Location center, int radius) {
             this.owner = owner; this.kind = kind; this.world = w;
@@ -311,7 +321,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             var en = it.next();
             if (en.getKey().body.isValid()) continue;
             Job j = jobs.get(en.getKey().owner);
-            if (j != null && en.getValue().target != null) j.queue.addFirst(en.getValue().target);
+            if (j != null && en.getValue().target != null) (j.kind == Kind.BUILD ? j.gq : j.queue).addFirst(en.getValue().target);
             if (j != null && en.getValue().item != null) j.claimedItems.remove(en.getValue().item.getUniqueId());
             if (j != null && en.getValue().entry >= 0) { j.bq.addFirst(en.getValue().entry); j.inFlight--; }
             it.remove();
@@ -333,7 +343,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             j.idle = 0;
             if (j.age % 100 == 0) { for (long k : j.chunks) j.world.addPluginChunkTicket((int) (k >> 32), (int) k, plugin); }
             if (j.paused && j.age % 100 == 0) {
-                List<ItemStack> left = deposit(j.owner, new ArrayList<>(j.pending));
+                List<ItemStack> left = deposit(j.owner, new ArrayList<>(j.pending), j.kind != Kind.BUILD);
                 j.pending.clear();
                 j.pending.addAll(left);
                 if (left.isEmpty() && (j.kind != Kind.COLLECT || hasRoom(j.owner))) {
@@ -348,19 +358,15 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 j.items = found;
             }
             if (j.kind == Kind.BUILD) {
-                if (j.needMats && j.age % 100 == 0) {
-                    boolean got = false;
-                    for (Material m : j.missing.keySet()) if (have(j.owner, m) > 0) { got = true; break; }
-                    if (got) {
-                        j.bq.addAll(j.waiting);
-                        j.waiting.clear();
-                        j.missing.clear();
-                        j.needMats = false;
-                        tell(j.owner, "Got new materials - building again.");
-                    }
-                }
+                if (j.needMats && j.age % 100 == 0) needMatsTick(j);
+                if (j.needMats && j.gathering && j.gq.size() < 128) gatherSearch(j);
                 if (!j.needMats && j.phase == 1 && j.ord >= j.order.length && j.bq.isEmpty() && j.inFlight == 0) {
-                    if (!j.waiting.isEmpty()) { j.needMats = true; tell(j.owner, missingText(j)); }
+                    if (!j.waiting.isEmpty()) {
+                        j.needMats = true;
+                        j.lastNote = null;
+                        tell(j.owner, missingText(j));
+                        needMatsTick(j);
+                    }
                     else stopJob(j.owner, "Build done! " + j.plan.name + ": placed " + j.placed + " blocks"
                             + (j.skipped > 0 ? ", " + j.skipped + " spots blocked by bedrock/unbreakable blocks" : "") + ".");
                 }
@@ -388,7 +394,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 NullRod.Pair p = crew.get(i);
                 WS s = ws.computeIfAbsent(p, k -> new WS());
                 try {
-                    if (j == null || j.paused || j.needMats) follow(p, o, i, crew.size());
+                    if (j != null && !j.paused && j.needMats && j.gathering) gather(p, s, j, o, i, crew.size());
+                    else if (j == null || j.paused || j.needMats) follow(p, o, i, crew.size());
                     else if (j.kind == Kind.BUILD) build(p, s, j, o, i, crew.size());
                     else if (j.kind == Kind.COLLECT) collect(p, s, j);
                     else work(p, s, j, o, i, crew.size());
@@ -436,7 +443,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
 
     /** Loot into chests; if there is no room, pause the job. */
     private void store(Job j, List<ItemStack> drops) {
-        List<ItemStack> left = deposit(j.owner, drops);
+        // builds keep everything in the linked chests, so the workers can count and use it
+        List<ItemStack> left = deposit(j.owner, drops, j.kind != Kind.BUILD);
         if (!left.isEmpty()) {
             j.pending.addAll(left);
             if (!j.paused) {
@@ -670,12 +678,14 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         boolean replant = j.kind == Kind.CHOP && c().getBoolean("replant-trees", true)
                 && Tag.DIRT.isTagged(b.getRelative(BlockFace.DOWN).getType());
         b.setType(Material.AIR, true);
-        if (replant) {
-            Material sap = m == Material.MANGROVE_LOG ? Material.MANGROVE_PROPAGULE
-                    : m.name().endsWith("_LOG") ? Material.getMaterial(m.name().replace("_LOG", "_SAPLING")) : null;
-            if (sap != null && sap.isBlock()) { b.setType(sap, true); removeOne(drops, sap); }
-        }
+        if (replant) replant(b, m, drops);
         return drops;
+    }
+
+    private static void replant(Block b, Material log, List<ItemStack> drops) {
+        Material sap = log == Material.MANGROVE_LOG ? Material.MANGROVE_PROPAGULE
+                : log.name().endsWith("_LOG") ? Material.getMaterial(log.name().replace("_LOG", "_SAPLING")) : null;
+        if (sap != null && sap.isBlock()) { b.setType(sap, true); removeOne(drops, sap); }
     }
 
     private static void removeOne(List<ItemStack> drops, Material m) {
@@ -837,6 +847,254 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         for (int i = 0; i < Math.min(12, l.size()); i++) sb.append(i > 0 ? ", " : "").append(l.get(i).getValue()).append(' ').append(l.get(i).getKey().name().toLowerCase(Locale.ROOT));
         if (l.size() > 12) sb.append(" and ").append(l.size() - 12).append(" more");
         return sb.append(". Put them in a linked chest - the workers continue by themselves.").toString();
+    }
+
+    // ---------------------------------------------------------------- out of materials: craft + gather
+
+    /** Every 5 seconds while a build waits: craft what we can, then send gatherers for the rest. */
+    private void needMatsTick(Job j) {
+        UUID o = j.owner;
+        Set<Material> vis = new HashSet<>();
+        for (var e : new ArrayList<>(j.missing.entrySet())) make(o, e.getKey(), e.getValue(), 0, vis);
+        boolean all = true, any = false;
+        for (var e : j.missing.entrySet()) {
+            int h = have(o, e.getKey());
+            if (h < e.getValue()) all = false;
+            if (h > 0) any = true;
+        }
+        if (all) { resume(j, "All materials ready - building again."); return; }
+        Map<Material, Integer> avail = chestTotals(o), raw = new LinkedHashMap<>(), cant = new LinkedHashMap<>();
+        int[] budget = {20000};
+        for (var e : j.missing.entrySet()) Crafter.plan(e.getKey(), e.getValue(), avail, raw, cant, 0, new HashSet<>(), budget);
+        if (j.gathering) j.gatherTicks += 100;
+        if (j.gatherTicks > c().getInt("gather.timeout-minutes", 30) * 1200) { for (var e : raw.entrySet()) cant.merge(e.getKey(), e.getValue(), Integer::sum); raw.clear(); }
+        j.raw = raw;
+        j.cant = cant;
+        j.sources = Crafter.sourcesFor(raw.keySet());
+        boolean on = c().getBoolean("gather.enabled", true) && !raw.isEmpty();
+        if (on && !j.gathering) { j.gathering = true; summonGatherers(j); }
+        if (!on && j.gathering) {
+            j.gathering = false;
+            dismissGatherers(j);
+            if (any) { resume(j, "Gatherers are done - building again."); return; }
+        }
+        if (!on && any) { resume(j, "Got new materials - building again."); return; }
+        String key = raw.keySet() + "|" + cant.keySet();
+        if (!key.equals(j.lastNote)) {
+            j.lastNote = key;
+            if (on) tell(o, "Gatherers are collecting: " + list(raw) + ". (Crafting and smelting happen by themselves in your chests.)");
+            if (!cant.isEmpty()) tell(o, "They can't get these - add them to a linked chest yourself: " + list(cant));
+        }
+    }
+
+    private void resume(Job j, String msg) {
+        j.bq.addAll(j.waiting);
+        j.waiting.clear();
+        j.missing.clear();
+        j.needMats = false;
+        j.gathering = false;
+        j.gq.clear();
+        j.gqueued.clear();
+        j.gatherTicks = 0;
+        j.lastNote = null;
+        dismissGatherers(j);
+        for (var en : ws.entrySet()) if (en.getKey().owner.equals(j.owner)) en.getValue().target = null;
+        tell(j.owner, msg);
+    }
+
+    private static String list(Map<Material, Integer> m) {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        for (var e : m.entrySet()) {
+            if (i++ == 10) { sb.append(" and ").append(m.size() - 10).append(" more"); break; }
+            sb.append(i > 1 ? ", " : "").append(e.getValue()).append(' ').append(e.getKey().name().toLowerCase(Locale.ROOT));
+        }
+        return sb.toString();
+    }
+
+    private Map<Material, Integer> chestTotals(UUID owner) {
+        Map<Material, Integer> out = new HashMap<>();
+        for (Block b : chests(owner)) if (b.getState(false) instanceof Container con)
+            for (ItemStack it : con.getInventory().getContents()) if (it != null && !it.getType().isAir()) out.merge(it.getType(), it.getAmount(), Integer::sum);
+        return out;
+    }
+
+    private Material best(UUID owner, List<Material> opts) {
+        Material best = opts.get(0);
+        int bh = -1;
+        for (Material m : opts) { int h = have(owner, m); if (h > bh) { bh = h; best = m; } }
+        return best;
+    }
+
+    /** Craft / cut / smelt `m` from what is in the linked chests (magic workshop, no fuel needed). */
+    private void make(UUID owner, Material m, int amount, int depth, Set<Material> visiting) {
+        if (depth >= 5 || have(owner, m) >= amount || !visiting.add(m)) return;
+        try {
+            for (Crafter.R r : Crafter.recipes(m)) {
+                int need = amount - have(owner, m);
+                if (need <= 0) return;
+                int crafts = (need + r.amount() - 1) / r.amount();
+                Map<Material, Integer> per = new LinkedHashMap<>(); // ingredient -> how many per craft
+                for (Crafter.Ing ing : r.ings()) {
+                    Material b = best(owner, ing.options());
+                    if (have(owner, b) < ing.count() * crafts) {
+                        for (Material opt : ing.options()) {
+                            if (Crafter.recipes(opt).isEmpty()) continue;
+                            make(owner, opt, ing.count() * crafts, depth + 1, visiting);
+                            if (have(owner, opt) >= ing.count() * crafts) break;
+                        }
+                        b = best(owner, ing.options());
+                    }
+                    per.merge(b, ing.count(), Integer::sum);
+                }
+                int possible = crafts;
+                for (var e : per.entrySet()) possible = Math.min(possible, have(owner, e.getKey()) / e.getValue());
+                if (possible <= 0) continue;
+                boolean ok = true;
+                for (var e : per.entrySet()) ok &= take(owner, e.getKey(), e.getValue() * possible);
+                if (!ok) return; // should not happen: we counted first
+                putChests(owner, new ItemStack(m, possible * r.amount()));
+            }
+        } finally { visiting.remove(m); }
+    }
+
+    private void putChests(UUID owner, ItemStack it) {
+        List<ItemStack> left = new ArrayList<>();
+        left.add(it);
+        Block last = null;
+        for (Block b : chests(owner)) {
+            if (left.isEmpty()) return;
+            if (!(b.getState(false) instanceof Container con)) continue;
+            last = b;
+            left = new ArrayList<>(con.getInventory().addItem(left.toArray(new ItemStack[0])).values());
+        }
+        if (last != null) for (ItemStack x : left) last.getWorld().dropItemNaturally(last.getLocation().add(0.5, 1, 0.5), x);
+    }
+
+    private void summonGatherers(Job j) {
+        Player o = Bukkit.getPlayer(j.owner);
+        int n = c().getInt("gather.extra-workers", 8);
+        if (o == null || n <= 0) return;
+        int x = (j.x1 + j.x2) / 2, z = (j.z1 + j.z2) / 2;
+        Location base = new Location(j.world, x + 0.5, j.world.getHighestBlockYAt(x, z) + 1, z + 0.5);
+        for (int i = 0; i < n; i++) {
+            ThreadLocalRandom r = ThreadLocalRandom.current();
+            Location l = base.clone().add(r.nextDouble(-3, 3), 0, r.nextDouble(-3, 3));
+            l.getWorld().spawnParticle(Particle.PORTAL, l.clone().add(0, 1, 0), 40, 0.3, 0.8, 0.3, 0.6);
+            j.temps.add(rod.spawnWorker(o, l));
+        }
+        base.getWorld().playSound(base, Sound.BLOCK_BEACON_ACTIVATE, 1.5f, 1.4f);
+        tell(j.owner, "Out of materials! Summoned " + n + " extra Worker Nulls to gather them.");
+    }
+
+    private void dismissGatherers(Job j) {
+        for (NullRod.Pair p : j.temps) if (p.body.isValid()) rod.removePair(p);
+        j.temps.clear();
+    }
+
+    /** Look down random columns around the build for natural blocks that give what we need. */
+    private void gatherSearch(Job j) {
+        if (j.sources.isEmpty()) return;
+        ThreadLocalRandom r = ThreadLocalRandom.current();
+        int rad = c().getInt("gather.radius", 96), cx = (j.x1 + j.x2) / 2, cz = (j.z1 + j.z2) / 2;
+        boolean overworld = j.world.getEnvironment() == World.Environment.NORMAL;
+        for (int k = 0; k < c().getInt("gather.columns-per-tick", 8); k++) {
+            int x = cx + r.nextInt(-rad, rad + 1), z = cz + r.nextInt(-rad, rad + 1);
+            if (x >= j.x1 - 4 && x <= j.x2 + 4 && z >= j.z1 - 4 && z <= j.z2 + 4) continue; // never dig under the build
+            if (!j.world.isChunkLoaded(x >> 4, z >> 4)) { j.world.getChunkAtAsync(x >> 4, z >> 4, true); continue; }
+            int top = j.world.getHighestBlockYAt(x, z), found = 0;
+            for (int y = top; y > j.world.getMinHeight() && found < 6; y--) {
+                Block b = j.world.getBlockAt(x, y, z);
+                Material m = b.getType();
+                if (!j.sources.contains(m)) continue;
+                long key = key(x, y, z);
+                if (j.gqueued.contains(key)) continue;
+                boolean log = Crafter.isLog(m);
+                if (log) { if (!isTree(b)) continue; }
+                else if (overworld && y > top - 4 && !Crafter.SURFACE_OK.contains(Crafter.itemFrom(m, j.raw.keySet()))) continue; // leave the surface alone
+                if (nearPlayerStuff(j, b)) continue;
+                if (log) { tree(j, b); found = 6; }
+                else { j.gq.add(b); j.gqueued.add(key); found++; }
+                if (j.gq.size() >= 128) return;
+            }
+        }
+    }
+
+    /** Skip anything within 8 blocks of chests, furnaces, beds, signs... (someone's base). */
+    private boolean nearPlayerStuff(Job j, Block b) {
+        for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
+            int ccx = (b.getX() >> 4) + dx, ccz = (b.getZ() >> 4) + dz;
+            if (!j.world.isChunkLoaded(ccx, ccz)) continue;
+            long ck = ((long) ccx << 32) | (ccz & 0xFFFFFFFFL);
+            int[] t = j.tiles.get(ck);
+            if (t == null) {
+                var states = j.world.getChunkAt(ccx, ccz).getTileEntities(false);
+                t = new int[states.length * 3];
+                for (int i = 0; i < states.length; i++) { t[i * 3] = states[i].getX(); t[i * 3 + 1] = states[i].getY(); t[i * 3 + 2] = states[i].getZ(); }
+                j.tiles.put(ck, t);
+            }
+            for (int i = 0; i < t.length; i += 3)
+                if (Math.abs(t[i] - b.getX()) <= 8 && Math.abs(t[i + 1] - b.getY()) <= 8 && Math.abs(t[i + 2] - b.getZ()) <= 8) return true;
+        }
+        return false;
+    }
+
+    private void tree(Job j, Block start) {
+        ArrayDeque<Block> todo = new ArrayDeque<>();
+        List<Block> logs = new ArrayList<>();
+        todo.add(start);
+        j.gqueued.add(key(start.getX(), start.getY(), start.getZ()));
+        while (!todo.isEmpty() && logs.size() < 300) {
+            Block b = todo.poll();
+            logs.add(b);
+            for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) {
+                Block n = b.getRelative(dx, dy, dz);
+                long k = key(n.getX(), n.getY(), n.getZ());
+                if (j.gqueued.contains(k) || !Crafter.isLog(n.getType())) continue;
+                j.gqueued.add(k);
+                todo.add(n);
+            }
+        }
+        logs.sort((a, b) -> Integer.compare(b.getY(), a.getY()));
+        j.gq.addAll(logs);
+    }
+
+    private void gather(NullRod.Pair p, WS s, Job j, Player o, int i, int n) {
+        if (s.target == null) {
+            s.breakT = -1;
+            while (!j.gq.isEmpty()) { Block b = j.gq.poll(); if (j.sources.contains(b.getType())) { s.target = b; break; } }
+            if (s.target == null) { follow(p, o, i, n); return; }
+            long ck = ((long) (s.target.getX() >> 4) << 32) | ((s.target.getZ() >> 4) & 0xFFFFFFFFL);
+            if (j.chunks.add(ck)) j.world.addPluginChunkTicket(s.target.getX() >> 4, s.target.getZ() >> 4, plugin);
+            ItemStack t = toolFor(s.target.getType(), Kind.DIG);
+            if (p.body.getEquipment().getItemInMainHand().getType() != t.getType()) p.body.getEquipment().setItemInMainHand(t.clone());
+        }
+        Block b = s.target;
+        Location goal = Crafter.isLog(b.getType()) ? stand(j, b, p.body.getLocation()) : b.getLocation().add(0.5, 1, 0.5);
+        if (!Crafter.isLog(b.getType())) goal = b.getLocation().add(0.5, 1, 0.5);
+        if (!move(p, goal, b.getLocation().add(0.5, 0.5, 0.5).toVector(), c().getDouble("speed", 0.6))) return;
+        if (s.breakT < 0) s.breakT = Math.max(1, c().getInt("break-ticks", 4));
+        if (s.breakT % 2 == 0) p.body.swingMainHand();
+        if (--s.breakT > 0) return;
+        s.target = null;
+        Material bt = b.getType();
+        if (!j.sources.contains(bt)) return;
+        List<ItemStack> drops = new ArrayList<>(b.getDrops(toolFor(bt, Kind.DIG), p.body));
+        BlockData bd = b.getBlockData();
+        Location fx = b.getLocation().add(0.5, 0.5, 0.5);
+        b.getWorld().spawnParticle(Particle.BLOCK, fx, 14, 0.3, 0.3, 0.3, bd);
+        b.getWorld().playSound(fx, bd.getSoundGroup().getBreakSound(), 0.7f, 1f);
+        boolean replant = Crafter.isLog(bt) && c().getBoolean("replant-trees", true) && Tag.DIRT.isTagged(b.getRelative(BlockFace.DOWN).getType());
+        b.setType(Material.AIR, true);
+        if (replant) replant(b, bt, drops);
+        for (ItemStack it : drops) {
+            Integer left = j.raw.get(it.getType());
+            if (left == null) continue;
+            if (left - it.getAmount() <= 0) j.raw.remove(it.getType()); else j.raw.put(it.getType(), left - it.getAmount());
+        }
+        j.sources = Crafter.sourcesFor(j.raw.keySet());
+        j.broken++;
+        store(j, drops);
     }
 
     // ---------------------------------------------------------------- files
@@ -1119,7 +1377,9 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     private static String str(Block b) { return b.getWorld().getName() + "," + b.getX() + "," + b.getY() + "," + b.getZ(); }
 
     /** Put items into linked chests, then the owner's inventory. Returns what didn't fit. */
-    private List<ItemStack> deposit(UUID owner, Collection<ItemStack> items) {
+    private List<ItemStack> deposit(UUID owner, Collection<ItemStack> items) { return deposit(owner, items, true); }
+
+    private List<ItemStack> deposit(UUID owner, Collection<ItemStack> items, boolean allowOwner) {
         Set<String> trash = new HashSet<>();
         for (String t : c().getStringList("trash")) trash.add(t.toUpperCase(Locale.ROOT));
         List<ItemStack> left = new ArrayList<>();
@@ -1130,7 +1390,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             left = new ArrayList<>(con.getInventory().addItem(left.toArray(new ItemStack[0])).values());
         }
         Player o = Bukkit.getPlayer(owner);
-        if (!left.isEmpty() && o != null && c().getBoolean("owner-inventory-fallback", true))
+        if (allowOwner && !left.isEmpty() && o != null && c().getBoolean("owner-inventory-fallback", true))
             left = new ArrayList<>(o.getInventory().addItem(left.toArray(new ItemStack[0])).values());
         return left;
     }
@@ -1159,6 +1419,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     private void stopJob(UUID owner, String msg) {
         Job j = jobs.remove(owner);
         if (j == null) return;
+        dismissGatherers(j);
         for (long k : j.chunks) j.world.removePluginChunkTicket((int) (k >> 32), (int) k, plugin);
         if (reAddOtherTickets != null) reAddOtherTickets.run(); // /chunkload areas keep their tickets
         for (var en : ws.entrySet()) if (en.getKey().owner.equals(owner)) { en.getValue().target = null; en.getValue().item = null; en.getValue().entry = -1; }
@@ -1184,7 +1445,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             case CHOP -> j.broken + " logs chopped";
             case FARM -> j.broken + " crops harvested";
             case COLLECT -> j.broken + " item stacks collected";
-            case BUILD -> j.plan.name + " - " + (j.needMats ? "WAITING FOR MATERIALS (/worker build materials)"
+            case BUILD -> j.plan.name + " - " + (j.needMats && j.gathering ? "GATHERING: " + list(j.raw)
+                    : j.needMats ? "WAITING FOR MATERIALS (/worker build materials)"
                     : j.phase == 0 ? "clearing " + (j.ord * 100L / Math.max(1, j.order.length)) + "%"
                     : "building " + (j.ord * 100L / Math.max(1, j.order.length)) + "%, " + j.placed + " placed");
         };
@@ -1224,6 +1486,13 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                             + (pl.maxX - pl.minX + 1) + "x" + (pl.maxY - pl.minY + 1) + "x" + (pl.maxZ - pl.minZ + 1)
                             + ", " + solid + " blocks, " + pl.pal.size() + " block types, " + (System.currentTimeMillis() - t) + " ms");
                 } catch (Exception ex) { s.sendMessage("[workers] FAIL " + f.getName() + ": " + ex); }
+            }
+            for (String t : new String[]{"STONE_BRICKS:64", "GLASS:32", "OAK_STAIRS:20", "SPRUCE_PLANKS:40", "TORCH:16",
+                    "SMOOTH_STONE_SLAB:12", "IRON_BLOCK:2", "POLISHED_ANDESITE:30", "LANTERN:4", "WHITE_WOOL:10"}) {
+                String[] q = t.split(":");
+                Map<Material, Integer> raw = new LinkedHashMap<>(), cant = new LinkedHashMap<>();
+                Crafter.plan(Material.valueOf(q[0]), Integer.parseInt(q[1]), new HashMap<>(), raw, cant, 0, new HashSet<>(), new int[]{20000});
+                s.sendMessage("[workers] plan " + q[1] + " " + q[0].toLowerCase(Locale.ROOT) + " -> gather: " + list(raw) + (cant.isEmpty() ? "" : " | can't: " + list(cant)));
             }
             return true;
         }
