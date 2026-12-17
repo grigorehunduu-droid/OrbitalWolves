@@ -94,7 +94,6 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
     private volatile boolean altVoiceForm;
     /** How we ask the model to think as little as possible (fast answers). Models differ: try each in turn. */
     private static final String[] THINK = {"{\"thinkingLevel\":\"minimal\"}", "{\"thinkingBudget\":0}", "{\"thinkingLevel\":\"low\"}", null};
-    private volatile int thinkMode = 0;
     private volatile boolean badText, badTts; // the chosen model is gone (404): pick automatically instead
     private final File keyFile, cacheDir;
     private long keyStamp = -1;
@@ -333,15 +332,15 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         boolean master = pl.getUniqueId().equals(c.owner);
         String speaker = pl.getName();
         UUID pid = pl.getUniqueId();
+        pl.sendActionBar(net.kyori.adventure.text.Component.text(cfg().getString("name", "Supreme Commander") + " is thinking...",
+                net.kyori.adventure.text.format.NamedTextColor.DARK_PURPLE));
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
             try {
                 JsonObject r = think(k, sys, hist, speaker, text, wav);
                 if (r == null) return;
                 String heard = str(r, "heard"), reply = str(r, "reply").trim(), order = str(r, "order"), target = str(r, "target");
                 if (reply.isEmpty()) return; // they weren't talking to the Commander
-                long s0 = System.currentTimeMillis();
-                short[] audio = cfg().getBoolean("speak", true) && api != null ? speech(k, reply) : null;
-                if (cfg().getBoolean("log-timing", true)) plugin.getLogger().info("[commander-voice] voice made in " + (System.currentTimeMillis() - s0) + " ms");
+                Feed feed = cfg().getBoolean("speak", true) && api != null ? new Feed() : null;
                 Bukkit.getScheduler().runTask(plugin, () -> {
                     if (!c.body.isValid()) return;
                     Deque<String> h = history.computeIfAbsent(cid, x -> new ArrayDeque<>());
@@ -349,10 +348,20 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                     h.addLast("You: " + reply);
                     while (h.size() > 12) h.pollFirst();
                     talkedTo.put(pid, System.currentTimeMillis());
-                    say(c, reply, audio);
+                    say(c, reply, null);              // words in chat right away
+                    if (feed != null) playFeed(c, feed); // voice plays while it is being made
                     Player p = Bukkit.getPlayer(pid);
                     if (master && p != null && cfg().getBoolean("voice-orders", true)) obey(p, order, target);
                 });
+                if (feed != null) {
+                    long s0 = System.currentTimeMillis();
+                    boolean ok = false;
+                    try { ok = speakStream(k, reply, feed); } catch (Exception ex) { fail("speaking: " + ex.getMessage()); }
+                    if (!ok) { short[] pcm = speech(k, reply); if (pcm != null) { feed.firstAt = System.currentTimeMillis(); feed.q.add(pcm); } }
+                    feed.done = true;
+                    if (cfg().getBoolean("log-timing", true)) plugin.getLogger().info("[commander-voice] voice started after "
+                            + (feed.firstAt > 0 ? (feed.firstAt - s0) + " ms" : "- (no voice)") + ", fully made after " + (System.currentTimeMillis() - s0) + " ms" + (ok ? " (streamed)" : ""));
+                }
             } catch (Exception ex) {
                 fail(ex.getMessage());
             } finally {
@@ -421,14 +430,8 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         if (pcm == null || api == null) return;
         VoicechatServerApi a = api;
         try {
-            Mouth m = mouths.computeIfAbsent(c.body.getUniqueId(), x -> new Mouth());
-            if (m.ch == null) {
-                m.ch = a.createEntityAudioChannel(UUID.randomUUID(), a.fromEntity(c.body));
-                if (m.ch == null) return;
-                m.ch.setDistance((float) cfg().getDouble("voice-distance", 32));
-                m.ch.setCategory(CATEGORY);
-            }
-            if (m.player != null && m.player.isPlaying()) m.player.stopPlaying();
+            Mouth m = mouth(c, a);
+            if (m == null) return;
             double vol = cfg().getDouble("volume", 1.0);
             short[] out = pcm;
             if (vol != 1.0) {
@@ -442,12 +445,53 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         }
     }
 
+    /** The Commander's voice channel (follows him around); stops whatever he was saying. */
+    private Mouth mouth(NullRod.Pair c, VoicechatServerApi a) {
+        Mouth m = mouths.computeIfAbsent(c.body.getUniqueId(), x -> new Mouth());
+        if (m.ch == null) {
+            m.ch = a.createEntityAudioChannel(UUID.randomUUID(), a.fromEntity(c.body));
+            if (m.ch == null) return null;
+            m.ch.setDistance((float) cfg().getDouble("voice-distance", 32));
+            m.ch.setCategory(CATEGORY);
+        }
+        if (m.player != null && m.player.isPlaying()) m.player.stopPlaying();
+        return m;
+    }
+
+    /** Play voice pieces as they arrive (silence while waiting for the next piece, up to 15 s). */
+    private void playFeed(NullRod.Pair c, Feed f) {
+        VoicechatServerApi a = api;
+        if (a == null || !c.body.isValid()) return;
+        double vol = cfg().getDouble("volume", 1.0);
+        try {
+            Mouth m = mouth(c, a);
+            if (m == null) return;
+            m.player = a.createAudioPlayer(m.ch, a.createEncoder(), () -> {
+                short[] out = new short[960];
+                int n = 0;
+                while (n < 960) {
+                    if (f.cur == null || f.pos >= f.cur.length) { f.cur = f.q.poll(); f.pos = 0; if (f.cur == null) break; }
+                    int k = Math.min(960 - n, f.cur.length - f.pos);
+                    for (int i = 0; i < k; i++) out[n + i] = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, Math.round(f.cur[f.pos + i] * vol)));
+                    n += k;
+                    f.pos += k;
+                }
+                if (n == 0) return f.done || ++f.waited > 750 ? null : new short[960];
+                f.waited = 0;
+                return out;
+            });
+            m.player.startPlaying();
+        } catch (Throwable ex) {
+            fail("voice playback: " + ex);
+        }
+    }
+
     // ================================================================ Gemini
 
     private record Res(int code, String body) { }
 
-    private Res call(String k, String url, String json) throws Exception {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(45)).header("x-goog-api-key", k);
+    private Res call(String k, String url, String json, int timeoutSec) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(timeoutSec)).header("x-goog-api-key", k);
         b = json == null ? b.GET() : b.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json));
         HttpResponse<String> r = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
         return new Res(r.statusCode(), r.body());
@@ -461,6 +505,9 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         return "HTTP " + r.code();
     }
 
+    /** Overloaded or out of quota: another model may answer right away. */
+    private static boolean busyCode(int code) { return code == 429 || code >= 500; }
+
     private void fail(String msg) {
         lastError = msg == null ? "unknown error" : msg.length() > 220 ? msg.substring(0, 220) : msg;
         plugin.getLogger().warning("[commander-voice] " + lastError);
@@ -471,36 +518,47 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         return m.find() ? Double.parseDouble(m.group(1)) : 0;
     }
 
-    /** Ask Google which models this key can use and pick a fast text model and a speech model. */
+    private volatile boolean listed;
+    private volatile List<String> textAlts = List.of(), ttsAlts = List.of();
+    private final Map<String, Integer> thinkModes = new ConcurrentHashMap<>();
+
+    /** The chosen model first, then the backups (best first), at most 3. */
+    private static List<String> order(String main, List<String> alts) {
+        java.util.LinkedHashSet<String> s = new java.util.LinkedHashSet<>();
+        if (main != null) s.add(main);
+        s.addAll(alts);
+        List<String> out = new ArrayList<>(s);
+        return out.size() > 3 ? out.subList(0, 3) : out;
+    }
+
+    /** Ask Google which models this key can use: the chosen ones (config) + backups for when they are overloaded. */
     private synchronized void pickModels(String k) throws Exception {
         String ct = cfg().getString("text-model", "auto"), cs = cfg().getString("tts-model", "auto");
-        if (textModel == null && !"auto".equalsIgnoreCase(ct) && !badText) textModel = ct;
-        if (ttsModel == null && !"auto".equalsIgnoreCase(cs) && !badTts) ttsModel = cs;
-        if (textModel != null && ttsModel != null) return;
-        Res r = call(k, BASE + "models?pageSize=1000", null);
-        if (r.code() != 200) throw new IllegalStateException("could not list Gemini models: " + errText(r));
-        String bestText = null, bestTts = null;
-        double st = -1e9, ss = -1e9;
-        for (JsonElement e : JsonParser.parseString(r.body()).getAsJsonObject().getAsJsonArray("models")) {
-            JsonObject m = e.getAsJsonObject();
-            String name = m.get("name").getAsString().replace("models/", "");
-            boolean gen = false;
-            if (m.has("supportedGenerationMethods")) for (JsonElement x : m.getAsJsonArray("supportedGenerationMethods")) if (x.getAsString().equals("generateContent")) gen = true;
-            if (!gen || !name.startsWith("gemini")) continue;
-            String n = name.toLowerCase(Locale.ROOT);
-            double v = version(n);
-            if (n.contains("tts")) {
-                double s = v * 10 + (n.contains("flash") ? 5 : 0) - (n.contains("preview") ? 1 : 0) - (n.contains("lite") ? 2 : 0) - (n.contains("pro") ? 3 : 0);
-                if (s > ss) { ss = s; bestTts = name; }
-            } else if (n.contains("flash") && !n.matches(".*(image|live|audio|embed|exp|robotics|computer|thinking|native|aqa|learnlm|gemma).*")) {
-                double s = v * 10 - (n.contains("preview") ? 3 : 0) - (n.contains("lite") ? 1 : 0);
-                if (s > st) { st = s; bestText = name; }
-            }
+        if (!listed) {
+            Res r = call(k, BASE + "models?pageSize=1000", null, 15);
+            if (r.code() == 200) {
+                Map<String, Double> text = new HashMap<>(), tts = new HashMap<>();
+                for (JsonElement e : JsonParser.parseString(r.body()).getAsJsonObject().getAsJsonArray("models")) {
+                    JsonObject m = e.getAsJsonObject();
+                    String name = m.get("name").getAsString().replace("models/", "");
+                    boolean gen = false;
+                    if (m.has("supportedGenerationMethods")) for (JsonElement x : m.getAsJsonArray("supportedGenerationMethods")) if (x.getAsString().equals("generateContent")) gen = true;
+                    if (!gen || !name.startsWith("gemini")) continue;
+                    String n = name.toLowerCase(Locale.ROOT);
+                    double v = version(n);
+                    if (n.contains("tts")) tts.put(name, v * 10 + (n.contains("flash") ? 5 : 0) - (n.contains("preview") ? 1 : 0) - (n.contains("lite") ? 2 : 0) - (n.contains("pro") ? 3 : 0));
+                    else if (n.contains("flash") && !n.matches(".*(image|live|audio|embed|exp|robotics|computer|thinking|native|aqa|learnlm|gemma).*"))
+                        text.put(name, v * 10 - (n.contains("preview") ? 3 : 0) - (n.contains("lite") ? 1 : 0));
+                }
+                textAlts = text.entrySet().stream().sorted(Map.Entry.<String, Double>comparingByValue().reversed()).map(Map.Entry::getKey).limit(4).toList();
+                ttsAlts = tts.entrySet().stream().sorted(Map.Entry.<String, Double>comparingByValue().reversed()).map(Map.Entry::getKey).limit(3).toList();
+                listed = true;
+                plugin.getLogger().info("[commander-voice] thinking models: " + textAlts + ", speaking models: " + ttsAlts);
+            } else if ("auto".equalsIgnoreCase(ct) || "auto".equalsIgnoreCase(cs)) throw new IllegalStateException("could not list Gemini models: " + errText(r));
         }
-        if (textModel == null) textModel = bestText;
-        if (ttsModel == null) ttsModel = bestTts;
+        if (textModel == null) textModel = !"auto".equalsIgnoreCase(ct) && !badText ? ct : textAlts.isEmpty() ? null : textAlts.get(0);
+        if (ttsModel == null) ttsModel = !"auto".equalsIgnoreCase(cs) && !badTts ? cs : ttsAlts.isEmpty() ? null : ttsAlts.get(0);
         if (textModel == null) throw new IllegalStateException("no Gemini text model found for this key");
-        plugin.getLogger().info("[commander-voice] using " + textModel + " to think and " + ttsModel + " to speak");
     }
 
     private JsonObject think(String k, String sys, List<String> hist, String speaker, String text, byte[] wav) throws Exception {
@@ -540,67 +598,153 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 + "\"required\":[\"heard\",\"reply\",\"order\"]}"));
         body.add("generationConfig", gc);
         long t0 = System.currentTimeMillis();
-        Res r;
-        while (true) {
-            gc.remove("thinkingConfig");
-            if (THINK[thinkMode] != null) gc.add("thinkingConfig", JsonParser.parseString(THINK[thinkMode]));
-            r = call(k, BASE + "models/" + textModel + ":generateContent", body.toString());
-            if (r.code() != 400 || THINK[thinkMode] == null || !errText(r).toLowerCase(Locale.ROOT).contains("think")) break;
-            thinkMode++; // this model doesn't take that setting: try the next way
-            plugin.getLogger().info("[commander-voice] " + textModel + ": thinking setting " + (THINK[thinkMode] == null ? "off" : THINK[thinkMode]));
+        Res r = null;
+        String used = null;
+        for (String m : order(textModel, textAlts)) {
+            try { r = thinkCall(k, m, body, gc); }
+            catch (java.net.http.HttpTimeoutException ex) { fail("thinking: " + m + " did not answer in time, trying another model"); r = null; continue; }
+            if (r.code() == 200) { used = m; break; }
+            if (r.code() == 404) { if (m.equals(textModel)) { badText = true; textModel = null; } continue; }
+            if (busyCode(r.code())) { fail("thinking: " + m + " is busy (" + errText(r) + "), trying another model"); continue; }
+            break;
         }
-        if (cfg().getBoolean("log-timing", true)) plugin.getLogger().info("[commander-voice] thought for " + (System.currentTimeMillis() - t0) + " ms");
-        if (r.code() == 404) { badText = true; textModel = null; }
-        if (r.code() != 200) { fail("thinking: " + errText(r)); return null; }
+        if (cfg().getBoolean("log-timing", true)) plugin.getLogger().info("[commander-voice] thought for " + (System.currentTimeMillis() - t0) + " ms" + (used != null ? " (" + used + ")" : ""));
+        if (r == null || r.code() != 200) { if (r != null) fail("thinking: " + errText(r)); return null; }
         String out = texts(r.body()).trim();
         if (out.startsWith("```")) out = out.replaceAll("^```(json)?", "").replaceAll("```$", "").trim();
         try { return JsonParser.parseString(out).getAsJsonObject(); }
         catch (Exception ex) { JsonObject o = new JsonObject(); o.addProperty("reply", out.length() > 200 ? "" : out); return o; }
     }
 
-    /** Text -> 48 kHz voice samples, or null. */
-    private short[] speech(String k, String line) throws Exception {
-        pickModels(k);
-        if (ttsModel == null) return null;
+    /** One model, thinking as little as it allows (models differ in how that is asked). */
+    private Res thinkCall(String k, String m, JsonObject body, JsonObject gc) throws Exception {
+        int timeout = cfg().getInt("think-timeout-seconds", 10);
+        while (true) {
+            int mode = thinkModes.getOrDefault(m, 0);
+            gc.remove("thinkingConfig");
+            if (THINK[mode] != null) gc.add("thinkingConfig", JsonParser.parseString(THINK[mode]));
+            Res r = call(k, BASE + "models/" + m + ":generateContent", body.toString(), timeout);
+            if (r.code() != 400 || THINK[mode] == null || !errText(r).toLowerCase(Locale.ROOT).contains("think")) return r;
+            thinkModes.put(m, mode + 1);
+        }
+    }
+
+    private String ttsBody(String line) {
         String style = cfg().getString("voice-style", "Say in a cold, deep, calm commanding voice:");
         String voice = cfg().getString("voice", "Algenib");
-        for (int attempt = 0; attempt < 2; attempt++) {
-            JsonObject body = new JsonObject();
-            JsonObject c = new JsonObject();
-            c.add("parts", arr(part("text", style + " " + line)));
-            body.add("contents", arr(c));
-            JsonObject gc = new JsonObject();
-            JsonArray mods = new JsonArray();
-            mods.add("AUDIO");
-            gc.add("responseModalities", mods);
-            gc.add("speechConfig", JsonParser.parseString(altVoiceForm
-                    ? "{\"voiceConfig\":{\"voice\":\"" + voice + "\"}}"
-                    : "{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":\"" + voice + "\"}}}"));
-            body.add("generationConfig", gc);
-            Res r = call(k, BASE + "models/" + ttsModel + ":generateContent", body.toString());
-            if (r.code() == 400 && attempt == 0) { altVoiceForm = !altVoiceForm; continue; } // the other way to name the voice
-            if (r.code() == 404) { badTts = true; ttsModel = null; }
-            if (r.code() != 200) { fail("speaking: " + errText(r)); return null; }
-            JsonObject o = JsonParser.parseString(r.body()).getAsJsonObject();
-            for (JsonElement ce : o.getAsJsonArray("candidates")) {
-                JsonObject cont = ce.getAsJsonObject().getAsJsonObject("content");
-                if (cont == null || !cont.has("parts")) continue;
-                for (JsonElement pe : cont.getAsJsonArray("parts")) {
-                    JsonObject p = pe.getAsJsonObject();
-                    JsonObject in = p.has("inlineData") ? p.getAsJsonObject("inlineData") : p.has("inline_data") ? p.getAsJsonObject("inline_data") : null;
-                    if (in == null || !in.has("data")) continue;
-                    String mime = in.has("mimeType") ? in.get("mimeType").getAsString() : in.has("mime_type") ? in.get("mime_type").getAsString() : "";
-                    Matcher rm = Pattern.compile("rate=(\\d+)").matcher(mime);
-                    int rate = rm.find() ? Integer.parseInt(rm.group(1)) : 24000;
-                    return to48k(Base64.getDecoder().decode(in.get("data").getAsString()), rate);
-                }
+        JsonObject body = new JsonObject();
+        JsonObject c = new JsonObject();
+        c.add("parts", arr(part("text", style + " " + line)));
+        body.add("contents", arr(c));
+        JsonObject gc = new JsonObject();
+        JsonArray mods = new JsonArray();
+        mods.add("AUDIO");
+        gc.add("responseModalities", mods);
+        gc.add("speechConfig", JsonParser.parseString(altVoiceForm
+                ? "{\"voiceConfig\":{\"voice\":\"" + voice + "\"}}"
+                : "{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":\"" + voice + "\"}}}"));
+        body.add("generationConfig", gc);
+        return body.toString();
+    }
+
+    /** Every audio piece in one answer (or one streamed chunk), as 48 kHz samples. */
+    private static List<short[]> audioParts(JsonObject o) {
+        List<short[]> out = new ArrayList<>();
+        if (!o.has("candidates")) return out;
+        for (JsonElement ce : o.getAsJsonArray("candidates")) {
+            JsonObject cont = ce.getAsJsonObject().getAsJsonObject("content");
+            if (cont == null || !cont.has("parts")) continue;
+            for (JsonElement pe : cont.getAsJsonArray("parts")) {
+                JsonObject p = pe.getAsJsonObject();
+                JsonObject in = p.has("inlineData") ? p.getAsJsonObject("inlineData") : p.has("inline_data") ? p.getAsJsonObject("inline_data") : null;
+                if (in == null || !in.has("data")) continue;
+                String mime = in.has("mimeType") ? in.get("mimeType").getAsString() : in.has("mime_type") ? in.get("mime_type").getAsString() : "";
+                Matcher rm = Pattern.compile("rate=(\\d+)").matcher(mime);
+                int rate = rm.find() ? Integer.parseInt(rm.group(1)) : 24000;
+                out.add(to48k(Base64.getDecoder().decode(in.get("data").getAsString()), rate));
             }
-            fail("speaking: no audio in the answer");
-            return null;
+        }
+        return out;
+    }
+
+    /** Text -> 48 kHz voice samples, or null (whole clip at once: for saved battle lines). */
+    private short[] speech(String k, String line) throws Exception {
+        pickModels(k);
+        int timeout = cfg().getInt("voice-timeout-seconds", 20);
+        for (String m : order(ttsModel, ttsAlts)) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                Res r;
+                try { r = call(k, BASE + "models/" + m + ":generateContent", ttsBody(line), timeout); }
+                catch (java.net.http.HttpTimeoutException ex) { fail("speaking: " + m + " did not answer in time"); break; }
+                if (r.code() == 400 && attempt == 0) { altVoiceForm = !altVoiceForm; continue; } // the other way to name the voice
+                if (r.code() == 404) { if (m.equals(ttsModel)) { badTts = true; ttsModel = null; } break; }
+                if (busyCode(r.code())) { fail("speaking: " + m + " is busy (" + errText(r) + ")"); break; }
+                if (r.code() != 200) { fail("speaking: " + errText(r)); return null; }
+                List<short[]> parts = audioParts(JsonParser.parseString(r.body()).getAsJsonObject());
+                if (parts.isEmpty()) { fail("speaking: no audio in the answer"); return null; }
+                int n = 0;
+                for (short[] s : parts) n += s.length;
+                short[] all = new short[n];
+                int at = 0;
+                for (short[] s : parts) { System.arraycopy(s, 0, all, at, s.length); at += s.length; }
+                return all;
+            }
         }
         return null;
     }
 
+    /** Voice that plays while Gemini is still making it. */
+    private static final class Feed {
+        final java.util.concurrent.ConcurrentLinkedQueue<short[]> q = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        volatile boolean done;
+        volatile long firstAt;
+        short[] cur;
+        int pos, waited;
+    }
+
+    /** Streams the voice into the feed piece by piece. true = some voice came. */
+    private boolean speakStream(String k, String line, Feed feed) throws Exception {
+        pickModels(k);
+        int timeout = cfg().getInt("voice-timeout-seconds", 20);
+        for (String m : order(ttsModel, ttsAlts)) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(BASE + "models/" + m + ":streamGenerateContent?alt=sse"))
+                        .timeout(Duration.ofSeconds(timeout)).header("x-goog-api-key", k).header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(ttsBody(line))).build();
+                HttpResponse<java.util.stream.Stream<String>> resp;
+                try { resp = http.send(req, HttpResponse.BodyHandlers.ofLines()); }
+                catch (java.net.http.HttpTimeoutException ex) { fail("speaking: " + m + " did not answer in time"); break; }
+                int code = resp.statusCode();
+                if (code != 200) {
+                    String err;
+                    try (var s = resp.body()) { err = errText(new Res(code, String.join("\n", s.toList()))); }
+                    if (code == 400 && attempt == 0) { altVoiceForm = !altVoiceForm; continue; }
+                    if (code == 404) { if (m.equals(ttsModel)) { badTts = true; ttsModel = null; } break; }
+                    fail("speaking: " + m + " " + err);
+                    if (busyCode(code)) break;
+                    return false;
+                }
+                boolean got = false;
+                try (var s = resp.body()) {
+                    var it = s.iterator();
+                    while (it.hasNext()) {
+                        String l = it.next();
+                        if (!l.startsWith("data:")) continue;
+                        try {
+                            for (short[] a : audioParts(JsonParser.parseString(l.substring(5).trim()).getAsJsonObject())) {
+                                if (!got) feed.firstAt = System.currentTimeMillis();
+                                feed.q.add(a);
+                                got = true;
+                            }
+                        } catch (Exception ignored) { }
+                    }
+                }
+                if (got) return true;
+                break; // this model gave no audio in a stream: try the next
+            }
+        }
+        return false;
+    }
     private static JsonObject part(String k, String v) { JsonObject o = new JsonObject(); o.addProperty(k, v); return o; }
     private static JsonArray arr(JsonElement e) { JsonArray a = new JsonArray(); a.add(e); return a; }
 
@@ -697,7 +841,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 s.sendMessage("§5The Supreme Commander is testing his voice" + (key() == null ? " §c(no Gemini key yet: chat only)" : "") + "§5.");
             }
             case "models" -> {
-                textModel = null; ttsModel = null; thinkMode = 0; badText = false; badTts = false;
+                textModel = null; ttsModel = null; thinkModes.clear(); listed = false; badText = false; badTts = false;
                 s.sendMessage("§5It will look for the best Gemini models again on the next line.");
             }
             default -> {

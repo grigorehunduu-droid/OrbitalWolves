@@ -401,7 +401,9 @@ commander-voice:
   voice-distance: 32          # how far its voice carries
   subtitle-radius: 32         # who sees its words in chat
   volume: 1.0
-  silence-ms: 700             # this much quiet = you finished talking
+  silence-ms: 600             # this much quiet = you finished talking
+  think-timeout-seconds: 10   # a model this slow is skipped for a backup model
+  voice-timeout-seconds: 20
   min-speech-seconds: 0.5
   max-requests-per-minute: 12 # protects your Gemini quota
   text-model: gemini-3.8-flash      # thinks (hears you, answers). auto = the newest fast Gemini model your key can use
