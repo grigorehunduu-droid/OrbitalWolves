@@ -259,7 +259,7 @@ workers:
   # Builds that run out of materials: craft/smelt from the chests, then summon gatherers for raw stuff.
   gather:
     enabled: true
-    extra-workers: 8          # extra Worker Nulls summoned while gathering (they leave when done)
+    extra-workers: 20         # extra Worker Nulls summoned while gathering (they leave when done)
     radius: 96                # how far from the build they look
     columns-per-tick: 8       # search speed (lower = less lag)
     timeout-minutes: 30       # give up on things they can't find after this long
