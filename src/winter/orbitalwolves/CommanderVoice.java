@@ -91,7 +91,11 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
     private final Set<UUID> busy = ConcurrentHashMap.newKeySet();
     private final Deque<Long> calls = new ArrayDeque<>();
     private volatile String textModel, ttsModel, lastError;
-    private volatile boolean noThinking = true, altVoiceForm;
+    private volatile boolean altVoiceForm;
+    /** How we ask the model to think as little as possible (fast answers). Models differ: try each in turn. */
+    private static final String[] THINK = {"{\"thinkingLevel\":\"minimal\"}", "{\"thinkingBudget\":0}", "{\"thinkingLevel\":\"low\"}", null};
+    private volatile int thinkMode = 0;
+    private volatile boolean badText, badTts; // the chosen model is gone (404): pick automatically instead
     private final File keyFile, cacheDir;
     private long keyStamp = -1;
     private String key;
@@ -335,7 +339,9 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 if (r == null) return;
                 String heard = str(r, "heard"), reply = str(r, "reply").trim(), order = str(r, "order"), target = str(r, "target");
                 if (reply.isEmpty()) return; // they weren't talking to the Commander
+                long s0 = System.currentTimeMillis();
                 short[] audio = cfg().getBoolean("speak", true) && api != null ? speech(k, reply) : null;
+                if (cfg().getBoolean("log-timing", true)) plugin.getLogger().info("[commander-voice] voice made in " + (System.currentTimeMillis() - s0) + " ms");
                 Bukkit.getScheduler().runTask(plugin, () -> {
                     if (!c.body.isValid()) return;
                     Deque<String> h = history.computeIfAbsent(cid, x -> new ArrayDeque<>());
@@ -468,8 +474,8 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
     /** Ask Google which models this key can use and pick a fast text model and a speech model. */
     private synchronized void pickModels(String k) throws Exception {
         String ct = cfg().getString("text-model", "auto"), cs = cfg().getString("tts-model", "auto");
-        if (!"auto".equalsIgnoreCase(ct)) textModel = ct;
-        if (!"auto".equalsIgnoreCase(cs)) ttsModel = cs;
+        if (textModel == null && !"auto".equalsIgnoreCase(ct) && !badText) textModel = ct;
+        if (ttsModel == null && !"auto".equalsIgnoreCase(cs) && !badTts) ttsModel = cs;
         if (textModel != null && ttsModel != null) return;
         Res r = call(k, BASE + "models?pageSize=1000", null);
         if (r.code() != 200) throw new IllegalStateException("could not list Gemini models: " + errText(r));
@@ -532,15 +538,19 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         gc.add("responseSchema", JsonParser.parseString("{\"type\":\"OBJECT\",\"properties\":{\"heard\":{\"type\":\"STRING\"},\"reply\":{\"type\":\"STRING\"},"
                 + "\"order\":{\"type\":\"STRING\",\"enum\":[\"none\",\"follow\",\"stay\",\"guard\",\"calm\",\"attack\"]},\"target\":{\"type\":\"STRING\"}},"
                 + "\"required\":[\"heard\",\"reply\",\"order\"]}"));
-        if (noThinking) gc.add("thinkingConfig", JsonParser.parseString("{\"thinkingBudget\":0}"));
         body.add("generationConfig", gc);
-        Res r = call(k, BASE + "models/" + textModel + ":generateContent", body.toString());
-        if (r.code() == 400 && noThinking) { // this model doesn't take that setting: ask again without it
-            noThinking = false;
+        long t0 = System.currentTimeMillis();
+        Res r;
+        while (true) {
             gc.remove("thinkingConfig");
+            if (THINK[thinkMode] != null) gc.add("thinkingConfig", JsonParser.parseString(THINK[thinkMode]));
             r = call(k, BASE + "models/" + textModel + ":generateContent", body.toString());
+            if (r.code() != 400 || THINK[thinkMode] == null || !errText(r).toLowerCase(Locale.ROOT).contains("think")) break;
+            thinkMode++; // this model doesn't take that setting: try the next way
+            plugin.getLogger().info("[commander-voice] " + textModel + ": thinking setting " + (THINK[thinkMode] == null ? "off" : THINK[thinkMode]));
         }
-        if (r.code() == 404) { textModel = null; ttsModel = null; }
+        if (cfg().getBoolean("log-timing", true)) plugin.getLogger().info("[commander-voice] thought for " + (System.currentTimeMillis() - t0) + " ms");
+        if (r.code() == 404) { badText = true; textModel = null; }
         if (r.code() != 200) { fail("thinking: " + errText(r)); return null; }
         String out = texts(r.body()).trim();
         if (out.startsWith("```")) out = out.replaceAll("^```(json)?", "").replaceAll("```$", "").trim();
@@ -569,7 +579,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
             body.add("generationConfig", gc);
             Res r = call(k, BASE + "models/" + ttsModel + ":generateContent", body.toString());
             if (r.code() == 400 && attempt == 0) { altVoiceForm = !altVoiceForm; continue; } // the other way to name the voice
-            if (r.code() == 404) ttsModel = null;
+            if (r.code() == 404) { badTts = true; ttsModel = null; }
             if (r.code() != 200) { fail("speaking: " + errText(r)); return null; }
             JsonObject o = JsonParser.parseString(r.body()).getAsJsonObject();
             for (JsonElement ce : o.getAsJsonArray("candidates")) {
@@ -687,7 +697,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 s.sendMessage("§5The Supreme Commander is testing his voice" + (key() == null ? " §c(no Gemini key yet: chat only)" : "") + "§5.");
             }
             case "models" -> {
-                textModel = null; ttsModel = null; noThinking = true;
+                textModel = null; ttsModel = null; thinkMode = 0; badText = false; badTts = false;
                 s.sendMessage("§5It will look for the best Gemini models again on the next line.");
             }
             default -> {

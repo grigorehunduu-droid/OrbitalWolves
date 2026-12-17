@@ -404,8 +404,9 @@ commander-voice:
   silence-ms: 700             # this much quiet = you finished talking
   min-speech-seconds: 0.5
   max-requests-per-minute: 12 # protects your Gemini quota
-  text-model: auto            # auto = the newest fast Gemini model your key can use
-  tts-model: auto             # auto = the newest Gemini speech model
+  text-model: gemini-3.8-flash      # thinks (hears you, answers). auto = the newest fast Gemini model your key can use
+  tts-model: gemini-3.8-flash-tts   # speaks. auto = the newest Gemini speech model. If Google removes one, it picks automatically
+  log-timing: true            # log how long each answer took (never what was said)
   voice: Algenib              # Gemini voice (Algenib = gravelly, Charon, Fenrir, Orus, Kore, Puck...)
   voice-style: "Say in a cold, deep, calm commanding voice:"
   temperature: 0.9
