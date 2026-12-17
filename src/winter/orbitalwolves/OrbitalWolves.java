@@ -74,7 +74,12 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         ChunkLoader loader = new ChunkLoader(this, trap);
         var cl = getCommand("chunkload");
         if (cl != null) { cl.setExecutor(loader); cl.setTabCompleter(loader); }
+        workers = new Workers(this, nullRod, loader::addAll);
+        var wk = getCommand("worker");
+        if (wk != null) { wk.setExecutor(workers); wk.setTabCompleter(workers); }
     }
+
+    private Workers workers;
 
     private NullRod nullRod;
     private SecretWeapons weapons;
@@ -82,6 +87,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
     @Override
     public void onDisable() {
         if (weapons != null) weapons.cleanup();
+        if (workers != null) workers.cleanup();
         if (nullRod != null) { nullRod.supremeAI.cleanup(); nullRod.dismiss(null); }
     }
 

@@ -55,7 +55,7 @@ final class ChunkLoader implements CommandExecutor, TabCompleter {
     }
 
     /** Every chunk gets its own ticket, so the whole square fully runs (mobs, villagers, redstone). */
-    private void addAll() {
+    void addAll() {
         int n = 0;
         for (Spot s : spots()) {
             World w = Bukkit.getWorld(s.world());

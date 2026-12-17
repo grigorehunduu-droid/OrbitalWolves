@@ -31,7 +31,15 @@ commands:
     description: Give the king's Royal Guard Rod
     usage: /royalguard give [small|medium|large|mega|all] [player] | kings
     permission: orbitalwolves.weapons
+  worker:
+    description: Give Worker Nulls jobs (dig, trench, mine, chop, farm, collect, chest, stop, status)
+    usage: /worker help
+    aliases: [workers]
+    permission: orbitalwolves.worker
 permissions:
+  orbitalwolves.worker:
+    description: Command your own Worker Nulls
+    default: op
   orbitalwolves.royalguard.receive:
     description: Kings automatically get the Royal Guard Rod (once)
     default: false

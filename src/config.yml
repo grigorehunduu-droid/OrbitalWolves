@@ -144,3 +144,24 @@ royal-guard:
     size: 1.0
     trim-material: gold
     trim-pattern: flow
+
+# Worker Nulls (/worker): never fight, float through blocks, dig/mine/chop/farm/collect into linked chests.
+workers:
+  sizes:
+    small: 2
+    medium: 4
+    large: 8
+    mega: 16
+  max-alive: 16              # per player
+  cooldown-seconds: 10
+  invulnerable: true
+  speed: 0.6                 # blocks per tick
+  break-ticks: 4             # ticks per block, per worker (4 = 5 blocks a second each)
+  max-side: 256              # biggest dig area side
+  default-radius: 24
+  max-radius: 64
+  scan-per-tick: 6000        # blocks checked per tick when searching (lower = less lag)
+  remove-liquids: true       # dig/trench removes water and lava in the area
+  replant-trees: true
+  owner-inventory-fallback: true   # no linked chest / chests full -> your inventory
+  trash: []                  # items thrown away instead of stored, e.g. [COBBLESTONE, DIRT]

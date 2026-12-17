@@ -9,6 +9,7 @@ Add-on for [OrbitalPlus](https://github.com/grigorehunduu-droid/OrbitalPlus).
   ("Null", a Mannequin in max netherite) spawns where each pearl lands, each with a random 10-digit name. Every legion also gets a Commander (name made of underscores, max mace, full quartz flow armor trims, tougher).
   Nulls never attack on sight: only whoever hits you, whoever you hit, or whoever hits them. Sneak + right-click sends them away. `/nullrod clear` removes all.
 - **Supreme Null Commander** (`/nullrod supreme [player]`): one boss with a PvP AI - elytra mace dives that lead the target (damage grows with fall height), Wind Burst combo re-dives, crit-hops, circle strafing, arrow dodging, pearling after runners, golden apples when low, and 3 totems.
+- **Worker Nulls** (Worker Null Rod, `/worker`): helpers that never fight. They float through blocks and dig an area or only its edge (down to bedrock with `deep`), mine whole ore veins, chop trees and replant, harvest and replant farms, and pick up dropped items. Loot goes into linked chests (`/worker chest`), with a trash list.
 - **Pearl trap refill** (`/ptrap [status|fill|on|off]`): keeps one ender pearl per online player floating in a bubble-column stasis
   chamber at the spot set in `config.yml`. Only refills while the bubble column is there.
 - **Secret weapons** (`/sw give <weapon|all> [player]`, alias of `/sweapon`):

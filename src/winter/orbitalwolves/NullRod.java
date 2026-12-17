@@ -84,6 +84,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         boolean manual = false;    // true = the AI moves the body itself (elytra flight); the brain follows the body
         boolean noBite = false;    // true = the wolf brain's bite does nothing (the AI does the hitting)
         int totems = 0;            // extra lives
+        boolean worker = false;    // a Worker Null (digs, mines, farms, collects; never fights)
         double damage = -1;        // -1 = use config damage
         long expireAt = 0;         // 0 = stays until killed
         Pair(Wolf brain, Mannequin body, UUID owner) { this.brain = brain; this.body = body; this.owner = owner; }
@@ -110,6 +111,45 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     }
 
     Pair pairOfBody(UUID id) { return byBody.get(id); }
+
+    List<Pair> allWorkers() {
+        List<Pair> out = new ArrayList<>();
+        for (Pair p : byBrain.values()) if (p.worker) out.add(p);
+        return out;
+    }
+
+    /** This owner's Worker Nulls. */
+    List<Pair> workersOf(UUID owner) {
+        List<Pair> out = new ArrayList<>();
+        for (Pair p : byBrain.values()) if (p.worker && p.owner.equals(owner) && p.body.isValid()) out.add(p);
+        return out;
+    }
+
+    void removePair(Pair p) {
+        p.body.getWorld().spawnParticle(Particle.PORTAL, p.body.getLocation().add(0, 1, 0), 40, 0.3, 0.8, 0.3, 0.5);
+        remove(p);
+    }
+
+    /** A Worker Null: black, 10-digit name, netherite pickaxe (Efficiency V, Fortune III), no armor, never fights. */
+    Pair spawnWorker(Player owner, Location l) {
+        String name = randomName();
+        String tex = cfg().getString("skin-texture", "block/black_concrete");
+        var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
+        if (tex != null && !tex.isBlank())
+            profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
+        ItemStack pick = gear(Material.NETHERITE_PICKAXE, Enchantment.EFFICIENCY, 5, Enchantment.FORTUNE, 3,
+                Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1);
+        Pair p = spawn(owner, l, profile.build(), name, new ItemStack[]{null, null, null, null, pick});
+        p.worker = true;
+        p.noBite = true;
+        p.manual = true;
+        p.dropGear = false;
+        try { p.body.setDescription(Component.text("Worker Null", NamedTextColor.GRAY)); } catch (Throwable ignored) { }
+        if (plugin.getConfig().getBoolean("workers.invulnerable", true)) p.body.setInvulnerable(true);
+        p.brain.setInvulnerable(true);
+        p.brain.setAware(false); // the worker AI moves him, not the wolf brain
+        return p;
+    }
 
     private ConfigurationSection sup() {
         ConfigurationSection c = plugin.getConfig().getConfigurationSection("null-rod.supreme");
@@ -679,7 +719,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
     private int count(UUID owner, boolean royal) {
         int n = 0;
-        for (Pair p : byBrain.values()) if (p.owner.equals(owner) && p.royal == royal) n++;
+        for (Pair p : byBrain.values()) if (p.owner.equals(owner) && p.royal == royal && !p.worker) n++;
         return n;
     }
 
@@ -691,6 +731,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         for (Pair p : new ArrayList<>(byBrain.values())) {
             if (owner != null && !p.owner.equals(owner)) continue;
             if (royal != null && p.royal != royal) continue;
+            if (royal != null && p.worker) continue; // workers are sent away with their own rod
             p.body.getWorld().spawnParticle(Particle.PORTAL, p.body.getLocation().add(0, 1, 0), 40, 0.3, 0.8, 0.3, 0.5);
             remove(p);
             n++;
