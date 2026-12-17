@@ -18,6 +18,33 @@ pearl-trap:
     - YourName
 # Orbital Null Rod: summons fake players in max netherite that fight like dogs.
 null-rod:
+  # Supreme Null Commander (/nullrod supreme): one boss with an elytra-mace PvP AI. Never attacks on sight.
+  supreme:
+    name: '__________'
+    max-alive: 1              # per owner
+    cooldown-seconds: 60
+    health: 100.0             # 50 hearts
+    totems: 3                 # extra lives
+    drop-gear: false          # true = drops his netherite + mace when finally killed
+    melee-damage: 16.0        # mace hit; crit-hops do 1.5x
+    hit-cooldown-ticks: 14
+    elytra-dives: true
+    dive-height: 18           # blocks above the target before diving
+    dive-speed: 1.9           # blocks per tick
+    dive-min-distance: 7      # dives when the target is at least this far (or flying / high up)
+    dive-max-distance: 60
+    dive-cooldown-seconds: 6
+    density-level: 5          # extra smash damage per block fallen (like Density V)
+    smash-max-damage: 60.0
+    shockwave-radius: 3.5
+    max-combo: 2              # Wind Burst re-dives after a smash
+    combo-chance: 0.6
+    pearl-distance: 22        # throws a pearl at targets farther than this
+    pearl-cooldown-seconds: 8
+    gapple-below: 0.4         # eats a golden apple under 40% health
+    gapple-cooldown-seconds: 25
+    trim-material: netherite
+    trim-pattern: silence
   # Rod sizes: name -> how many Nulls one right-click rains down. Give with /nullrod <size>.
   sizes:
     small: 3

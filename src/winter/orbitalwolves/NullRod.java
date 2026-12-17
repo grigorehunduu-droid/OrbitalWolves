@@ -80,13 +80,18 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         boolean dropGear = true;   // mirrors never drop (their gear is a copy)
         boolean commander = false; // the mace-wielding leader of a legion
         boolean royal = false;     // a Royal Guard (king's rod) instead of a Null
+        boolean supreme = false;   // the Supreme Null Commander (boss with PvP AI)
+        boolean manual = false;    // true = the AI moves the body itself (elytra flight); the brain follows the body
+        boolean noBite = false;    // true = the wolf brain's bite does nothing (the AI does the hitting)
+        int totems = 0;            // extra lives
         double damage = -1;        // -1 = use config damage
         long expireAt = 0;         // 0 = stays until killed
         Pair(Wolf brain, Mannequin body, UUID owner) { this.brain = brain; this.body = body; this.owner = owner; }
     }
 
     private final OrbitalWolves plugin;
-    private final NamespacedKey rodKey, sizeKey, pearlKey, commanderKey, royalKey, royalGivenKey;
+    private final NamespacedKey rodKey, sizeKey, pearlKey, commanderKey, royalKey, royalGivenKey, supremeKey;
+    final SupremeAI supremeAI;
     private final Map<UUID, Pair> byBrain = new HashMap<>();
     private final Map<UUID, Pair> byBody = new HashMap<>();
     private final Map<UUID, Long> cooldown = new HashMap<>();
@@ -99,7 +104,105 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         this.commanderKey = new NamespacedKey(plugin, "null_commander");
         this.royalKey = new NamespacedKey(plugin, "royal_guard");
         this.royalGivenKey = new NamespacedKey(plugin, "royal_rod_given");
+        this.supremeKey = new NamespacedKey(plugin, "supreme_rod");
         Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 1L, 1L);
+        this.supremeAI = new SupremeAI(plugin, this);
+    }
+
+    Pair pairOfBody(UUID id) { return byBody.get(id); }
+
+    private ConfigurationSection sup() {
+        ConfigurationSection c = plugin.getConfig().getConfigurationSection("null-rod.supreme");
+        return c != null ? c : plugin.getConfig().createSection("null-rod.supreme");
+    }
+
+    // ---------------------------------------------------------------- Supreme Null Commander Rod
+
+    ItemStack supremeRod() {
+        ItemStack it = new ItemStack(Material.FISHING_ROD);
+        ItemMeta m = it.getItemMeta();
+        m.displayName(Component.text("Supreme Null Commander Rod", NamedTextColor.DARK_RED, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+        m.lore(List.of(
+                Component.text("Right-click: summon the Supreme", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("Null Commander where you look.", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("Elytra mace dives, PvP AI, totems.", NamedTextColor.DARK_RED).decoration(TextDecoration.ITALIC, false),
+                Component.text("Sneak + right-click: send him away", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false)));
+        m.setEnchantmentGlintOverride(true);
+        m.setUnbreakable(true);
+        m.getPersistentDataContainer().set(supremeKey, PersistentDataType.BYTE, (byte) 1);
+        it.setItemMeta(m);
+        return it;
+    }
+
+    private boolean isSupremeRod(ItemStack it) {
+        return it != null && it.hasItemMeta() && it.getItemMeta().getPersistentDataContainer().has(supremeKey, PersistentDataType.BYTE);
+    }
+
+    private void useSupreme(Player p) {
+        UUID me = p.getUniqueId();
+        if (p.isSneaking()) {
+            int n = 0;
+            for (Pair x : new ArrayList<>(byBrain.values())) if (x.supreme && x.owner.equals(me)) { remove(x); n++; }
+            p.sendActionBar(Component.text(n > 0 ? "The Supreme Commander has left." : "No Supreme Commander to send away.", NamedTextColor.DARK_RED));
+            return;
+        }
+        int alive = 0;
+        for (Pair x : byBrain.values()) if (x.supreme && x.owner.equals(me)) alive++;
+        if (alive >= sup().getInt("max-alive", 1)) { p.sendActionBar(Component.text("Your Supreme Commander is already here.", NamedTextColor.RED)); return; }
+        UUID cdKey = new UUID(~me.getMostSignificantBits(), me.getLeastSignificantBits());
+        long now = System.currentTimeMillis(), wait = cooldown.getOrDefault(cdKey, 0L) - now;
+        if (wait > 0) { p.sendActionBar(Component.text("Supreme Rod recharging: " + (wait / 1000 + 1) + "s", NamedTextColor.RED)); return; }
+        cooldown.put(cdKey, now + sup().getInt("cooldown-seconds", 60) * 1000L);
+        Block tb = p.getTargetBlockExact(cfg().getInt("target-range", 300), FluidCollisionMode.NEVER);
+        Location center = tb != null ? tb.getLocation().add(0.5, 1, 0.5) : p.getLocation();
+        World w = center.getWorld();
+        double top = Math.min(center.getY() + cfg().getDouble("pearl-height", 40), w.getMaxHeight() - 2);
+        for (double y = center.getY(); y < top; y += 0.8)
+            w.spawnParticle(Particle.REVERSE_PORTAL, center.getX(), y, center.getZ(), 10, 0.25, 0.1, 0.25, 0.02);
+        w.playSound(center, Sound.ENTITY_WITHER_SPAWN, 1.5f, 0.6f);
+        p.sendActionBar(Component.text("The Supreme Null Commander is coming...", NamedTextColor.DARK_RED));
+        String owner = me.toString();
+        Bukkit.getScheduler().runTaskLater(plugin, () -> w.spawn(new Location(w, center.getX(), top, center.getZ()), EnderPearl.class, pearl -> {
+            pearl.setVelocity(new Vector(0, -1.8, 0));
+            pearl.getPersistentDataContainer().set(pearlKey, PersistentDataType.STRING, owner);
+            pearl.getPersistentDataContainer().set(supremeKey, PersistentDataType.BYTE, (byte) 1);
+        }), cfg().getInt("warning-ticks", 20) + 10L);
+    }
+
+    /** The boss: name '__________', max netherite + max mace, elytra dives, PvP AI, totems. */
+    Pair summonSupremeAt(Player owner, Location l) {
+        ConfigurationSection c = sup();
+        String name = c.getString("name", "__________");
+        String tex = cfg().getString("skin-texture", "block/black_concrete");
+        var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());
+        if (tex != null && !tex.isBlank())
+            profile.skinPatch(ResolvableProfile.SkinPatch.skinPatch().body(Key.key(tex)).build());
+        Pair p = spawn(owner, l, profile.build(), name, null);
+        p.commander = true;
+        p.supreme = true;
+        p.noBite = true;
+        p.totems = c.getInt("totems", 3);
+        p.dropGear = c.getBoolean("drop-gear", false);
+        p.body.getEquipment().setItemInMainHand(gear(Material.MACE, Enchantment.DENSITY, 5, Enchantment.BREACH, 4, Enchantment.WIND_BURST, 3,
+                Enchantment.FIRE_ASPECT, 2, Enchantment.UNBREAKING, 3, Enchantment.MENDING, 1));
+        try { p.body.getEquipment().setDropChance(EquipmentSlot.HAND, 0f); } catch (Throwable ignored) { }
+        p.body.customName(Component.text(name, NamedTextColor.DARK_RED, TextDecoration.BOLD));
+        try { p.body.setDescription(Component.text("Supreme Commander", NamedTextColor.DARK_RED)); } catch (Throwable ignored) { }
+        double hp = c.getDouble("health", 100.0);
+        var maxHp = p.body.getAttribute(Attribute.MAX_HEALTH);
+        if (maxHp != null) maxHp.setBaseValue(hp);
+        p.body.setHealth(hp);
+        TrimMaterial mat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_MATERIAL).get(NamespacedKey.minecraft(c.getString("trim-material", "netherite")));
+        TrimPattern pat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_PATTERN).get(NamespacedKey.minecraft(c.getString("trim-pattern", "silence")));
+        if (mat != null && pat != null) {
+            EntityEquipment eq = p.body.getEquipment();
+            eq.setHelmet(trim(eq.getHelmet(), mat, pat));
+            eq.setChestplate(trim(eq.getChestplate(), mat, pat));
+            eq.setLeggings(trim(eq.getLeggings(), mat, pat));
+            eq.setBoots(trim(eq.getBoots(), mat, pat));
+        }
+        supremeAI.add(p);
+        return p;
     }
 
     private ConfigurationSection cfg() {
@@ -235,6 +338,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         if (e.getAction() != Action.RIGHT_CLICK_AIR && e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
         Player p = e.getPlayer();
         ItemStack held = p.getInventory().getItemInMainHand();
+        if (isSupremeRod(held)) { e.setCancelled(true); useSupreme(p); return; }
         boolean royal = isRoyalRod(held);
         if (!royal && !isRod(held)) return;
         e.setCancelled(true); // no fishing bobber
@@ -325,6 +429,13 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         w.playSound(l, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 0.5f);
         Player owner = Bukkit.getPlayer(UUID.fromString(o));
         if (owner == null) return;
+        if (pearl.getPersistentDataContainer().has(supremeKey, PersistentDataType.BYTE)) {
+            w.strikeLightningEffect(l);
+            w.playSound(l, Sound.ITEM_MACE_SMASH_GROUND_HEAVY, 2f, 0.4f);
+            w.spawnParticle(Particle.EXPLOSION, l.clone().add(0, 0.5, 0), 6, 1, 0.3, 1, 0);
+            summonSupremeAt(owner, l);
+            return;
+        }
         if (isCommander) {
             w.playSound(l, Sound.ITEM_MACE_SMASH_GROUND_HEAVY, 2f, 0.6f);
             w.spawnParticle(Particle.EXPLOSION, l.clone().add(0, 0.5, 0), 3, 0.5, 0.2, 0.5, 0);
@@ -450,7 +561,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     @EventHandler(ignoreCancelled = true)
     public void onFish(PlayerFishEvent e) {
         ItemStack h = e.getPlayer().getInventory().getItemInMainHand();
-        if (isRod(h) || isRoyalRod(h)) e.setCancelled(true);
+        if (isRod(h) || isRoyalRod(h) || isSupremeRod(h)) e.setCancelled(true);
     }
 
     // ---------------------------------------------------------------- summoning
@@ -604,6 +715,11 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
                 continue;
             }
             if (p.brain.isSitting()) p.brain.setSitting(false);
+            if (p.manual) { // AI is flying the body: keep the invisible brain with it
+                p.brain.teleport(p.body.getLocation());
+                p.brain.setVelocity(new Vector(0, 0, 0));
+                continue;
+            }
             Location l = p.brain.getLocation();
             l.setYaw(p.brain.getBodyYaw());
             p.body.teleport(l);
@@ -633,6 +749,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         if (e instanceof EntityDamageByEntityEvent by && byBrain.containsKey(by.getDamager().getUniqueId())) {
             Pair p = byBrain.get(by.getDamager().getUniqueId());
             e.setCancelled(true);
+            if (p.noBite) return; // the Supreme AI does its own hitting
             if (!(victim instanceof LivingEntity target) || friendly(p, victim)) return;
             p.body.swingMainHand();
             double dmg = p.damage >= 0 ? p.damage : cfg().getDouble("damage", 17.0);
@@ -716,6 +833,13 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             s.sendMessage("§5Removed " + dismiss(null) + " fake player(s).");
             return true;
         }
+        if (a.length > 0 && a[0].equalsIgnoreCase("supreme")) {
+            Player target = a.length > 1 ? Bukkit.getPlayerExact(a[1]) : (s instanceof Player p ? p : null);
+            if (target == null) { s.sendMessage("§cPlayer not found."); return true; }
+            target.getInventory().addItem(supremeRod());
+            s.sendMessage("§4Gave the Supreme Null Commander Rod to " + target.getName() + ".");
+            return true;
+        }
         Map<String, Integer> sizes = sizes();
         if (a.length > 0 && a[0].equalsIgnoreCase("all")) {
             Player target = a.length > 1 ? Bukkit.getPlayerExact(a[1]) : (s instanceof Player p ? p : null);
@@ -740,7 +864,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     @Override
     public List<String> onTabComplete(CommandSender s, Command cmd, String label, String[] a) {
         List<String> out = new ArrayList<>();
-        if (a.length == 1) { out.addAll(sizes().keySet()); out.add("all"); out.add("clear"); }
+        if (a.length == 1) { out.addAll(sizes().keySet()); out.add("all"); out.add("clear"); out.add("supreme"); }
         if (a.length <= 2) for (Player p : Bukkit.getOnlinePlayers()) out.add(p.getName());
         String last = a.length == 0 ? "" : a[a.length - 1].toLowerCase();
         out.removeIf(x -> !x.toLowerCase().startsWith(last));

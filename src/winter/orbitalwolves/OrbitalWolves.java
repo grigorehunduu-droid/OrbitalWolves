@@ -82,7 +82,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
     @Override
     public void onDisable() {
         if (weapons != null) weapons.cleanup();
-        if (nullRod != null) nullRod.dismiss(null);
+        if (nullRod != null) { nullRod.supremeAI.cleanup(); nullRod.dismiss(null); }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
