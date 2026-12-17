@@ -293,13 +293,15 @@ workers:
   load-chunks: true # keep the chunks around every Worker loaded, so they work with nobody near
   load-chunk-radius: 1 # 1 = the chunk they stand in + the 8 around it
   invulnerable: false   # full survival: they can get hurt, fall, drown and die
-  walk-speed: 0.25 # blocks per tick when walking (a sprinting player is about 0.28)
-  reach: 4.5 # how far they reach to break or place, like a player
+  walk-speed: 0.3 # blocks per tick when walking (a sprinting player is about 0.28)
+  reach: 6 # how far they reach to break or place (a player: 4.5)
   path-max-nodes: 2500 # how hard they look for a way (lower = less lag)
-  path-searches-per-tick: 4
-  tool-efficiency: 0 # Efficiency level of their tools (0 = plain netherite tools: stone takes 1/4 s, obsidian 8 s)
-  break-speed: 1.0 # x faster breaking (1.0 = like a player)
-  break-delay-ticks: 5 # wait between blocks, like a player
+  path-searches-per-tick: 10
+  tool-efficiency: 5 # Efficiency level of their tools (5 = like a good player: stone is almost instant)
+  break-speed: 1.5 # x faster breaking (1.0 = like a player)
+  break-delay-ticks: 1 # wait between blocks (a player: 5)
+  place-ticks: 1 # time to place one block (was 4)
+  build-reach: 8 # builders break/place up to this far without walking closer
   max-side: 256              # biggest dig area side
   default-radius: 24
   max-radius: 64              # chop / farm / collect only. /worker mine has no limit

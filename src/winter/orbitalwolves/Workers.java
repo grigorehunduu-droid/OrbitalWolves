@@ -1399,7 +1399,13 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             if (show != null && p.body.getEquipment().getItemInMainHand().getType() != show.getType()) p.body.getEquipment().setItemInMainHand(show);
         }
         Block b = at(j, s.entry);
-        if (!go(p, s, b, null, 0, null, true, walk())) return;
+        double far = c().getDouble("build-reach", 8);
+        boolean near = p.body.getEyeLocation().distanceSquared(b.getLocation().add(0.5, 0.5, 0.5)) <= far * far;
+        if (near) { if (s.path != null) { s.path = null; if (physics()) rod.legs.brake(p); } }
+        else if (!go(p, s, b, null, 0, null, true, walk())) {
+            if (!s.giveUp) return;
+            s.giveUp = false; s.fails = 0; s.path = null; // no way to get there: do it from where it stands, don't stay stuck
+        }
         if (s.phase == 0) {
             if (!b.isLiquid() && !b.getType().isAir() && !mine(p, s, b, toolFor(b.getType(), Kind.DIG))) return; // break it like a player
         } else {
