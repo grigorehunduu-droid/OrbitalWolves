@@ -302,7 +302,8 @@ workers:
   break-delay-ticks: 5 # wait between blocks, like a player
   max-side: 256              # biggest dig area side
   default-radius: 24
-  max-radius: 64
+  max-radius: 64              # chop / farm / collect only. /worker mine has no limit
+  mine-new-chunks: false      # true = no-limit mining also goes into land nobody has visited yet (makes new chunks: slower, bigger world)
   scan-per-tick: 6000        # blocks checked per tick when searching (lower = less lag)
   remove-liquids: true       # dig/trench removes water and lava in the area
   replant-trees: true

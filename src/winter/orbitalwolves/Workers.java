@@ -113,6 +113,11 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         String lastNote;
         int gatherTicks;
         boolean travel; // not a real job: lets workers dig through natural blocks to reach a spot
+        // mining with no size limit: search chunk by chunk in rings around the start, closest first
+        boolean spiral, chunkOk, ringHadLand;
+        int c0x, c0z, ring, ringPos, dx, dz, maxRing = -1; // maxRing -1 = no limit
+        int lx, ly, lz;
+        long chunksSearched;
 
         Job(UUID owner, Kind kind, World w, int x1, int y1, int z1, int x2, int y2, int z2, int edge, Location center, int radius) {
             this.owner = owner; this.kind = kind; this.world = w;
@@ -1080,6 +1085,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
 
     /** Scan on through the job area for one more block to do (null = nothing found this tick). */
     private Block scanOne(Job j) {
+        if (j.spiral) return scanSpiral(j);
         boolean liquids = c().getBoolean("remove-liquids", true);
         while (!j.scanDone && j.scanLeft-- > 0) {
             int x = j.cx, y = j.cy, z = j.cz;
@@ -1096,6 +1102,69 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             if (!isTarget(j, b)) continue;
             if (j.kind == Kind.MINE || j.kind == Kind.CHOP) { vein(j, b); if (!j.queue.isEmpty()) return j.queue.poll(); }
             return b;
+        }
+        return null;
+    }
+
+    /** Next chunk in the rings around the start (ring 0 = the start chunk, ring r = the 8r chunks around it). */
+    private void nextChunk(Job j) {
+        j.chunkOk = false;
+        j.ringPos++;
+        if (j.ring == 0 || j.ringPos >= 8 * j.ring) {
+            if (j.ring > 0 && !j.ringHadLand) { j.scanDone = true; return; } // a whole ring of never-visited land: the explored world ends
+            j.ring++;
+            j.ringPos = 0;
+            j.ringHadLand = false;
+            if (j.maxRing >= 0 && j.ring > j.maxRing) { j.scanDone = true; return; }
+        }
+        int r = j.ring, side = j.ringPos / (2 * r), off = j.ringPos % (2 * r);
+        switch (side) {
+            case 0 -> { j.dx = -r + off; j.dz = -r; }
+            case 1 -> { j.dx = r; j.dz = -r + off; }
+            case 2 -> { j.dx = r - off; j.dz = r; }
+            default -> { j.dx = -r; j.dz = r - off; }
+        }
+    }
+
+    /** Does this chunk have any of the wanted blocks? (a quick look at the chunk's block list) */
+    private static boolean chunkHas(org.bukkit.Chunk ch, Set<Material> want) {
+        for (Material m : want) {
+            try {
+                org.bukkit.block.data.BlockData bd = m.createBlockData();
+                if (ch.contains(bd)) return true;
+                if (bd instanceof org.bukkit.block.data.Lightable l) { l.setLit(!l.isLit()); if (ch.contains(l)) return true; }
+            } catch (Throwable ex) { return true; } // can't tell: search it
+        }
+        return false;
+    }
+
+    /** Mining with no limit: search chunk after chunk outward from where the job started. */
+    private Block scanSpiral(Job j) {
+        World w = j.world;
+        int top = w.getEnvironment() == World.Environment.NETHER ? Math.min(126, w.getMaxHeight() - 1) : w.getMaxHeight() - 1;
+        int bottom = w.getMinHeight() + 1;
+        boolean newLand = c().getBoolean("mine-new-chunks", false);
+        while (!j.scanDone && j.scanLeft > 0) {
+            int cx = j.c0x + j.dx, cz = j.c0z + j.dz;
+            if (!j.chunkOk) {
+                j.scanLeft -= 50;
+                if (!newLand && !w.isChunkGenerated(cx, cz)) { j.chunksSearched++; nextChunk(j); continue; }
+                j.ringHadLand = true;
+                if (!w.isChunkLoaded(cx, cz)) { w.getChunkAtAsync(cx, cz, newLand); return null; }
+                j.chunksSearched++;
+                if (!chunkHas(w.getChunkAt(cx, cz), j.want)) { nextChunk(j); continue; }
+                j.chunkOk = true;
+                j.lx = 0; j.lz = 0; j.ly = top;
+            }
+            if (!w.isChunkLoaded(cx, cz)) { w.getChunkAtAsync(cx, cz, newLand); return null; }
+            int x = (cx << 4) + j.lx, y = j.ly, z = (cz << 4) + j.lz;
+            j.scanLeft--;
+            if (++j.lx > 15) { j.lx = 0; if (++j.lz > 15) { j.lz = 0; if (--j.ly < bottom) nextChunk(j); } }
+            if (j.queued.contains(key(x, y, z))) continue;
+            Block b = w.getBlockAt(x, y, z);
+            if (!isTarget(j, b)) continue;
+            vein(j, b);
+            if (!j.queue.isEmpty()) return j.queue.poll();
         }
         return null;
     }
@@ -2046,7 +2115,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     private void startJob(Player p, Job j) {
         stopJob(p.getUniqueId(), null);
         int cx1 = j.x1 >> 4, cx2 = j.x2 >> 4, cz1 = j.z1 >> 4, cz2 = j.z2 >> 4;
-        for (int x = cx1; x <= cx2; x++) for (int z = cz1; z <= cz2; z++) j.chunks.add(((long) x << 32) | (z & 0xFFFFFFFFL));
+        if (!j.spiral) // (no-limit mining doesn't hold the whole area loaded: the workers load the chunks they are in)
+            for (int x = cx1; x <= cx2; x++) for (int z = cz1; z <= cz2; z++) j.chunks.add(((long) x << 32) | (z & 0xFFFFFFFFL));
         for (Block b : chests(p.getUniqueId())) if (b.getWorld().equals(j.world)) j.chunks.add(((long) (b.getX() >> 4) << 32) | ((b.getZ() >> 4) & 0xFFFFFFFFL));
         for (long k : j.chunks) j.world.addPluginChunkTicket((int) (k >> 32), (int) k, plugin);
         jobs.put(p.getUniqueId(), j);
@@ -2083,7 +2153,9 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         String what = j.kind.name().toLowerCase(Locale.ROOT);
         String prog = switch (j.kind) {
             case DIG, TRENCH -> (j.total > 0 ? (j.done() * 100 / j.total) : 100) + "% scanned, " + j.broken + " blocks dug";
-            case MINE -> j.broken + " ores mined" + (j.scanDone ? "" : ", searching " + (j.done() * 100 / Math.max(1, j.total)) + "%");
+            case MINE -> j.broken + " ores mined" + (j.scanDone ? "" : j.spiral
+                    ? ", searched " + j.chunksSearched + " chunks, now ~" + (j.ring * 16) + " blocks out" + (j.maxRing < 0 ? " (no limit)" : " of " + (j.maxRing * 16))
+                    : ", searching " + (j.done() * 100 / Math.max(1, j.total)) + "%");
             case CHOP -> j.broken + " logs chopped";
             case FARM -> j.broken + " crops harvested";
             case COLLECT -> j.broken + " item stacks collected";
@@ -2177,10 +2249,12 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                         + " from Y " + top + " down to Y " + bottom + (deep ? " (bedrock)" : "") + ". §7" + j.total + " blocks max.");
             }
             case "mine" -> {
-                int r = c().getInt("default-radius", 24);
+                int r = -1; // no number = no limit: they keep going outward until /worker stop
                 List<String> names = new ArrayList<>();
                 for (int i = 1; i < a.length; i++) {
-                    try { r = Math.max(4, Math.min(maxR, Integer.parseInt(a[i]))); } catch (NumberFormatException ex) { names.add(a[i]); }
+                    try { r = Math.max(4, Integer.parseInt(a[i])); } catch (NumberFormatException ex) {
+                        if (!a[i].equalsIgnoreCase("far") && !a[i].equalsIgnoreCase("nolimit")) names.add(a[i]);
+                    }
                 }
                 Set<Material> want = EnumSet.noneOf(Material.class);
                 for (String n : names) {
@@ -2197,11 +2271,16 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 if (want.isEmpty()) { p.sendMessage("§cDon't know that block. Example: §b/worker mine 32 diamond"); return true; }
                 Location l = p.getLocation();
                 World w = l.getWorld();
-                Job j = new Job(me, Kind.MINE, w, l.getBlockX() - r, w.getMinHeight() + 1, l.getBlockZ() - r, l.getBlockX() + r,
-                        Math.min(w.getMaxHeight() - 1, l.getBlockY() + 32), l.getBlockZ() + r, 1, l, r);
+                int box = r < 0 ? (int) Math.min(29_000_000, w.getWorldBorder().getSize() / 2 + 64) : r;
+                int bx = r < 0 ? (int) w.getWorldBorder().getCenter().getX() : l.getBlockX(), bz = r < 0 ? (int) w.getWorldBorder().getCenter().getZ() : l.getBlockZ();
+                Job j = new Job(me, Kind.MINE, w, bx - box, w.getMinHeight() + 1, bz - box, bx + box, w.getMaxHeight() - 1, bz + box, 1, l, Math.max(r, 0));
                 j.want.addAll(want);
+                j.spiral = true;
+                j.c0x = l.getBlockX() >> 4; j.c0z = l.getBlockZ() >> 4;
+                j.maxRing = r < 0 ? -1 : (r + 15) / 16;
                 startJob(p, j);
-                p.sendMessage("§bWorker Nulls: mining " + (names.isEmpty() ? "all ores" : String.join(", ", names)) + " within " + r + " blocks of you, whole veins.");
+                p.sendMessage("§bWorker Nulls: mining " + (names.isEmpty() ? "all ores" : String.join(", ", names)) + ", whole veins, closest first, "
+                        + (r < 0 ? "§fwith no limit§b - they keep going further out until §f/worker stop§b." : "within " + r + " blocks of you."));
             }
             case "chop", "farm", "collect" -> {
                 int r = sub.equals("collect") ? 16 : c().getInt("default-radius", 24);
@@ -2261,7 +2340,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         s.sendMessage("§b/worker pos1 §7/ §bpos2 §7- mark 2 corners (the block you look at)");
         s.sendMessage("§b/worker dig [deep] §7- dig out the area (deep = to bedrock)");
         s.sendMessage("§b/worker trench [deep] [width] §7- dig only the edge of the area");
-        s.sendMessage("§b/worker mine [radius] [ore...] §7- mine ores around you, e.g. §b/worker mine 32 diamond");
+        s.sendMessage("§b/worker mine [radius] [ore...] §7- mine ores, closest first; no radius = no limit. e.g. §b/worker mine quartz");
         s.sendMessage("§b/worker chop [radius] §7- chop trees and replant");
         s.sendMessage("§b/worker farm [radius] §7- harvest + replant crops, forever");
         s.sendMessage("§b/worker collect [radius] §7- pick up dropped items, forever");
