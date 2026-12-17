@@ -323,6 +323,7 @@ survival:
   restock-distance: 8      # ...and get refilled when they come back near you (not in a fight)
   pick-up-items: true      # they pick up items; keep useful ones, bring the rest to you
   gear-breaks: true        # armor, weapons, tools and elytras wear out and break (repaired at restock)
+  drop-everything: true    # when one dies it drops EVERYTHING like a real player: armor, weapons, spare weapons, totems, food, pearls, apples, found items (mirrors never)
   drop-items-on-death: true
   death-messages: true     # "X was slain by Y" in chat
   tab-list: true           # they show in the Tab player list

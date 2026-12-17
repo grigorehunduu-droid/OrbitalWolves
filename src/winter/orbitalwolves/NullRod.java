@@ -78,6 +78,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     static final class Pair {
         final Wolf brain; final Mannequin body; final UUID owner;
         boolean dropGear = true;   // mirrors never drop (their gear is a copy)
+        boolean mirror;
         boolean commander = false; // the mace-wielding leader of a legion
         boolean royal = false;     // a Royal Guard (king's rod) instead of a Null
         boolean supreme = false;   // the Supreme Null Commander (boss with PvP AI)
@@ -854,6 +855,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
                 copy(src.getHelmet()), copy(src.getChestplate()), copy(src.getLeggings()), copy(src.getBoots()), copy(src.getItemInMainHand())};
         Pair p = spawn(owner, l, prof, name, gear);
         p.dropGear = false;
+        p.mirror = true;
         p.damage = damage;
         p.expireAt = System.currentTimeMillis() + seconds * 1000L;
         p.brain.setTarget(of);
@@ -1149,10 +1151,24 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         e.getDrops().clear();
         e.setDroppedExp(0);
         if (survival != null) survival.onDeath(p, e);
-        if (p.dropGear && cfg().getBoolean("drop-gear", true)) {
+        boolean everything = survival != null && survival.dropsAll(p); // like a real player: the whole inventory
+        if (everything || (p.dropGear && cfg().getBoolean("drop-gear", true))) {
             EntityEquipment eq = p.body.getEquipment();
-            for (ItemStack it : new ItemStack[]{eq.getHelmet(), eq.getChestplate(), eq.getLeggings(), eq.getBoots(), eq.getItemInMainHand()})
+            for (ItemStack it : new ItemStack[]{eq.getHelmet(), eq.getChestplate(), eq.getLeggings(), eq.getBoots(), eq.getItemInMainHand(),
+                    everything ? eq.getItemInOffHand() : null})
                 if (it != null && !it.getType().isAir()) e.getDrops().add(it.clone());
+        }
+        if (everything) {
+            java.util.Set<Material> have = java.util.EnumSet.noneOf(Material.class);
+            for (ItemStack it : e.getDrops()) if (it != null) have.add(it.getType());
+            List<ItemStack> spare = new ArrayList<>(supremeAI.carried(p));
+            spare.addAll(squad.carried(p));
+            for (ItemStack it : spare) {
+                if (it == null || it.getType().isAir() || have.contains(it.getType())) continue;
+                ItemStack worn = survival.prepare(p, it); // with its wear; null = it broke
+                if (worn != null) { e.getDrops().add(worn); have.add(it.getType()); }
+            }
+            if (p.totems > 0) e.getDrops().add(new ItemStack(Material.TOTEM_OF_UNDYING, Math.min(64, p.totems)));
         }
         remove(p);
     }

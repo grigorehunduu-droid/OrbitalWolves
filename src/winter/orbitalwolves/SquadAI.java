@@ -724,6 +724,16 @@ final class SquadAI implements Listener {
 
     // ---------------------------------------------------------------- tricks
 
+    /** Weapons this soldier carries (dropped on death). */
+    List<ItemStack> carried(NullRod.Pair p) {
+        S s = all.get(p);
+        List<ItemStack> out = new ArrayList<>();
+        if (s == null) return out;
+        if (s.sword != null) out.add(s.sword);
+        if (s.bow != null) out.add(s.bow);
+        return out;
+    }
+
     private boolean physics() { return plugin.getConfig().getBoolean("survival.physics", true); }
     private void bvel(NullRod.Pair p, Vector v) { if (!physics()) bvel(p, v); else if (!Legs.hurt(p)) rod.legs.vel(p, v); }
     private Vector cvel(NullRod.Pair p) { return physics() ? p.body.getVelocity() : cvel(p); }

@@ -456,7 +456,7 @@ final class Survival implements Listener {
         if (k != null) {
             e.getDrops().addAll(k.bag);
             k.bag.clear();
-            if (p.dropGear && cfg().getBoolean("drop-items-on-death", true)) {
+            if ((p.dropGear || dropsAll(p)) && cfg().getBoolean("drop-items-on-death", true)) {
                 for (Map.Entry<String, Integer> en : k.items.entrySet()) {
                     Material m = switch (en.getKey()) {
                         case "food" -> Material.COOKED_BEEF; case "pearl" -> Material.ENDER_PEARL; case "gapple" -> Material.GOLDEN_APPLE;
@@ -476,6 +476,9 @@ final class Survival implements Listener {
         }
         Bukkit.getServer().broadcast(msg);
     }
+
+    /** Drop the whole inventory on death like a real player (not mirrors: their gear is a copy of someone's). */
+    boolean dropsAll(NullRod.Pair p) { return !p.mirror && cfg().getBoolean("drop-everything", true); }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerKilled(PlayerDeathEvent e) {

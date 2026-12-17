@@ -291,6 +291,15 @@ final class SupremeAI implements Listener {
         }
     }
 
+    /** Weapons and armor this one carries but is not wearing/holding right now (dropped on death). */
+    List<ItemStack> carried(NullRod.Pair p) {
+        St s = all.get(p);
+        List<ItemStack> out = new ArrayList<>();
+        if (s == null) return out;
+        for (ItemStack it : new ItemStack[]{s.mace, s.spear, s.trident, s.chest}) if (it != null) out.add(it);
+        return out;
+    }
+
     private boolean physics() { return plugin.getConfig().getBoolean("survival.physics", true); }
     /** Walk a step toward a spot (real physics: velocity, blocks stop it). */
     private void mv(NullRod.Pair p, Location next) { if (physics()) rod.legs.moveTo(p, next); else p.body.teleport(next); }
