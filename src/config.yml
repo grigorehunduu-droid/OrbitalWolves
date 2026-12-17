@@ -172,3 +172,5 @@ workers:
     radius: 96                # how far from the build they look
     columns-per-tick: 8       # search speed (lower = less lag)
     timeout-minutes: 30       # give up on things they can't find after this long
+    hunt-mobs: true           # kill mobs for drops (wool, string, leather, slime...). Never pets, named, babies, leashed, penned, or the last 2 nearby
+    mob-damage: 20.0          # damage per hit

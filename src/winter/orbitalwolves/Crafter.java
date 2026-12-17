@@ -36,6 +36,8 @@ final class Crafter {
     static final Map<Material, Set<Material>> GATHER = new EnumMap<>(Material.class);
     /** Gather these anywhere (not only underground). */
     static final Set<Material> SURFACE_OK = EnumSet.noneOf(Material.class);
+    /** Raw items that come from killing mobs, and which mobs. */
+    static final Map<Material, Set<org.bukkit.entity.EntityType>> MOBS = new EnumMap<>(Material.class);
 
     static {
         src(Material.COBBLESTONE, "STONE");
@@ -67,6 +69,84 @@ final class Crafter {
             Material m = Material.getMaterial(s);
             if (m != null) SURFACE_OK.add(m);
         }
+        // plants (paper, green dye, pumpkins...)
+        for (String s : new String[]{"SUGAR_CANE", "CACTUS", "PUMPKIN", "BAMBOO", "KELP", "VINE", "SWEET_BERRIES"}) {
+            Material m = Material.getMaterial(s);
+            if (m == null) continue;
+            if (s.equals("KELP")) src(m, "KELP", "KELP_PLANT");
+            else if (s.equals("SWEET_BERRIES")) src(m, "SWEET_BERRY_BUSH");
+            else src(m, s);
+            SURFACE_OK.add(m);
+        }
+        src(Material.MELON_SLICE, "MELON");
+        SURFACE_OK.add(Material.MELON_SLICE);
+        // flowers -> dyes (for colored wool, concrete, terracotta, glass...)
+        for (Material m : Material.values()) {
+            if (m.isLegacy() || !m.isBlock() || !org.bukkit.Tag.FLOWERS.isTagged(m)) continue;
+            if (m.name().contains("LEAVES") || m.name().contains("AZALEA") || m == Material.MANGROVE_PROPAGULE) continue;
+            if (m.isItem()) { src(m, m.name()); SURFACE_OK.add(m); }
+        }
+
+        // mob drops
+        mob("STRING", "SPIDER", "CAVE_SPIDER");
+        mob("BONE", "SKELETON", "STRAY", "BOGGED", "WITHER_SKELETON");
+        mob("ARROW", "SKELETON", "STRAY", "BOGGED");
+        mob("ROTTEN_FLESH", "ZOMBIE", "HUSK", "DROWNED", "ZOMBIE_VILLAGER", "ZOMBIFIED_PIGLIN");
+        mob("GUNPOWDER", "CREEPER", "GHAST");
+        mob("SLIME_BALL", "SLIME");
+        mob("ENDER_PEARL", "ENDERMAN");
+        mob("BLAZE_ROD", "BLAZE");
+        mob("MAGMA_CREAM", "MAGMA_CUBE");
+        mob("GHAST_TEAR", "GHAST");
+        mob("PHANTOM_MEMBRANE", "PHANTOM");
+        mob("SHULKER_SHELL", "SHULKER");
+        mob("GLOWSTONE_DUST", "WITCH");
+        mob("PRISMARINE_SHARD", "GUARDIAN", "ELDER_GUARDIAN");
+        mob("PRISMARINE_CRYSTALS", "GUARDIAN", "ELDER_GUARDIAN");
+        mob("INK_SAC", "SQUID");
+        mob("GLOW_INK_SAC", "GLOW_SQUID");
+        mob("LEATHER", "COW", "MOOSHROOM", "HORSE", "DONKEY", "MULE", "LLAMA");
+        mob("RABBIT_HIDE", "RABBIT");
+        mob("FEATHER", "CHICKEN");
+        mob("BEEF", "COW", "MOOSHROOM");
+        mob("PORKCHOP", "PIG");
+        mob("CHICKEN", "CHICKEN");
+        mob("MUTTON", "SHEEP");
+        mob("RABBIT", "RABBIT");
+        mob("COD", "COD");
+        mob("SALMON", "SALMON");
+        mob("TROPICAL_FISH", "TROPICAL_FISH");
+        mob("PUFFERFISH", "PUFFERFISH");
+        mob("GOLD_NUGGET", "ZOMBIFIED_PIGLIN");
+        for (org.bukkit.DyeColor c : org.bukkit.DyeColor.values()) mob(c.name() + "_WOOL", "SHEEP"); // sheep give wool of their own color
+    }
+
+    private static void mob(String item, String... types) {
+        Material m = Material.getMaterial(item);
+        if (m == null) return;
+        for (String t : types) {
+            try { MOBS.computeIfAbsent(m, k -> new HashSet<>()).add(org.bukkit.entity.EntityType.valueOf(t)); } catch (IllegalArgumentException ignored) { }
+        }
+        if (MOBS.containsKey(m) && MOBS.get(m).isEmpty()) MOBS.remove(m);
+    }
+
+    static boolean gatherable(Material m) { return GATHER.containsKey(m) || MOBS.containsKey(m); }
+
+    /** Is this mob worth killing for what we still need? */
+    static boolean wanted(org.bukkit.entity.LivingEntity e, Set<Material> raw) {
+        if (e instanceof org.bukkit.entity.Sheep sh) {
+            if (sh.isSheared()) return raw.contains(Material.MUTTON);
+            Material wool = Material.getMaterial(sh.getColor() == null ? "WHITE_WOOL" : sh.getColor().name() + "_WOOL");
+            if (raw.contains(wool) || raw.contains(Material.MUTTON)) return true;
+            return false;
+        }
+        for (Material m : raw) { Set<org.bukkit.entity.EntityType> s = MOBS.get(m); if (s != null && s.contains(e.getType())) return true; }
+        return false;
+    }
+
+    static boolean anyMob(Set<Material> raw) {
+        for (Material m : raw) if (MOBS.containsKey(m)) return true;
+        return false;
     }
 
     private static void src(Material item, String... blocks) {
@@ -121,6 +201,11 @@ final class Crafter {
                 if (r != null) out.computeIfAbsent(res.getType(), k -> new ArrayList<>()).add(r);
             } catch (Throwable ignored) { }
         }
+        // concrete: powder + water (the workers "wet" it for free)
+        for (org.bukkit.DyeColor c : org.bukkit.DyeColor.values()) {
+            Material con = Material.getMaterial(c.name() + "_CONCRETE"), pow = Material.getMaterial(c.name() + "_CONCRETE_POWDER");
+            if (con != null && pow != null) out.computeIfAbsent(con, k -> new ArrayList<>()).add(new R(1, List.of(new Ing(List.of(pow), 1)), 2));
+        }
         for (List<R> l : out.values()) l.sort((a, b) -> a.kind() - b.kind()); // stonecutter first, then crafting, then furnace
         recipes = out;
     }
@@ -161,10 +246,19 @@ final class Crafter {
             amount -= t;
             if (amount == 0) return true;
         }
-        if (GATHER.containsKey(m)) { raw.merge(m, amount, Integer::sum); return true; }
-        if (depth >= 5 || visiting.contains(m) || --budget[0] < 0) { cant.merge(m, amount, Integer::sum); return false; }
+        // colored wool: dye white wool first (colored sheep are rare); other gatherables: gather directly
+        boolean dyeFirst = m.name().endsWith("_WOOL") && m != Material.WHITE_WOOL;
+        if (gatherable(m) && !dyeFirst) { raw.merge(m, amount, Integer::sum); return true; }
+        if (depth >= 5 || visiting.contains(m) || --budget[0] < 0) {
+            if (gatherable(m)) { raw.merge(m, amount, Integer::sum); return true; }
+            cant.merge(m, amount, Integer::sum);
+            return false;
+        }
         visiting.add(m);
         try {
+            // try every recipe, keep the one that needs the least (and least rare) gathering
+            Map<Material, Integer> bestAvail = null, bestRaw = null;
+            double bestCost = Double.MAX_VALUE;
             for (R r : recipes(m)) {
                 int crafts = (amount + r.amount() - 1) / r.amount();
                 Map<Material, Integer> avail2 = new HashMap<>(avail), raw2 = new HashMap<>(raw);
@@ -180,12 +274,19 @@ final class Crafter {
                     if (!found) { ok = false; break; }
                 }
                 if (ok) {
-                    avail.clear(); avail.putAll(avail2);
-                    raw.clear(); raw.putAll(raw2);
-                    return true;
+                    double cost = 0;
+                    for (var e : raw2.entrySet()) cost += (e.getValue() - raw.getOrDefault(e.getKey(), 0)) * weight(e.getKey());
+                    if (cost < bestCost) { bestCost = cost; bestAvail = avail2; bestRaw = raw2; }
+                    if (cost == 0) break;
                 }
             }
+            if (bestRaw != null) {
+                avail.clear(); avail.putAll(bestAvail);
+                raw.clear(); raw.putAll(bestRaw);
+                return true;
+            }
         } finally { visiting.remove(m); }
+        if (gatherable(m)) { raw.merge(m, amount, Integer::sum); return true; } // e.g. colored wool: hunt sheep of that color
         cant.merge(m, amount, Integer::sum);
         return false;
     }
@@ -197,9 +298,24 @@ final class Crafter {
         return l.size() > 6 ? l.subList(0, 6) : l;
     }
 
+    private static final Set<String> RARE = Set.of("PITCHER_PLANT", "TORCHFLOWER", "OPEN_EYEBLOSSOM", "CLOSED_EYEBLOSSOM",
+            "WITHER_ROSE", "LILY_OF_THE_VALLEY", "BLUE_ORCHID", "ALLIUM", "CACTUS_FLOWER", "SPORE_BLOSSOM", "CHORUS_FLOWER", "EMERALD", "DIAMOND",
+            "GLOW_INK_SAC", "SHULKER_SHELL", "GHAST_TEAR", "PHANTOM_MEMBRANE", "PRISMARINE_CRYSTALS", "SWEET_BERRIES");
+
+    /** How hard something is to gather (for picking the easiest recipe). */
+    static double weight(Material m) {
+        if (RARE.contains(m.name())) return 12;
+        if (m.name().endsWith("_WOOL") && m != Material.WHITE_WOOL) return 15; // colored sheep are rare
+        if (MOBS.containsKey(m)) return 2;
+        return 1;
+    }
+
     private static int score(Material m, Map<Material, Integer> avail) {
-        if (avail.getOrDefault(m, 0) > 0) return 3;
-        if (GATHER.containsKey(m)) return m == Material.OAK_LOG || m == Material.COBBLESTONE ? 2 : 1; // common stuff first
+        if (avail.getOrDefault(m, 0) > 0) return 4;
+        if (RARE.contains(m.name())) return 0;
+        if (m == Material.WHITE_WOOL) return 3; // dye white wool, not hunt rare colored sheep
+        if (GATHER.containsKey(m)) return m == Material.OAK_LOG || m == Material.COBBLESTONE ? 3 : 2; // blocks before mobs
+        if (MOBS.containsKey(m)) return m.name().endsWith("_WOOL") ? 0 : 1;
         return 0;
     }
 

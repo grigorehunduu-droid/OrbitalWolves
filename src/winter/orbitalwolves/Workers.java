@@ -104,6 +104,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         final Set<Long> gqueued = new HashSet<>();
         final List<NullRod.Pair> temps = new ArrayList<>();
         final Map<Long, int[]> tiles = new HashMap<>();
+        final ArrayDeque<UUID> pq = new ArrayDeque<>();
+        final Set<UUID> pqueued = new HashSet<>();
         String lastNote;
         int gatherTicks;
 
@@ -137,7 +139,12 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         Item item;
         int breakT = -1;
         int entry = -1, phase;
+        org.bukkit.entity.LivingEntity prey;
+        int chase;
     }
+
+    /** Mobs a gatherer is hunting -> the build job that wants their drops. */
+    private final Map<UUID, Job> hunted = new HashMap<>();
 
     /** A schematic waiting for /worker build confirm, shown as a glowing box. */
     static final class Preview {
@@ -323,6 +330,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             Job j = jobs.get(en.getKey().owner);
             if (j != null && en.getValue().target != null) (j.kind == Kind.BUILD ? j.gq : j.queue).addFirst(en.getValue().target);
             if (j != null && en.getValue().item != null) j.claimedItems.remove(en.getValue().item.getUniqueId());
+            if (en.getValue().prey != null) hunted.remove(en.getValue().prey.getUniqueId());
             if (j != null && en.getValue().entry >= 0) { j.bq.addFirst(en.getValue().entry); j.inFlight--; }
             it.remove();
         }
@@ -864,8 +872,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         }
         if (all) { resume(j, "All materials ready - building again."); return; }
         Map<Material, Integer> avail = chestTotals(o), raw = new LinkedHashMap<>(), cant = new LinkedHashMap<>();
-        int[] budget = {20000};
-        for (var e : j.missing.entrySet()) Crafter.plan(e.getKey(), e.getValue(), avail, raw, cant, 0, new HashSet<>(), budget);
+        for (var e : j.missing.entrySet()) Crafter.plan(e.getKey(), e.getValue(), avail, raw, cant, 0, new HashSet<>(), new int[]{4000});
         if (j.gathering) j.gatherTicks += 100;
         if (j.gatherTicks > c().getInt("gather.timeout-minutes", 30) * 1200) { for (var e : raw.entrySet()) cant.merge(e.getKey(), e.getValue(), Integer::sum); raw.clear(); }
         j.raw = raw;
@@ -898,7 +905,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         j.gatherTicks = 0;
         j.lastNote = null;
         dismissGatherers(j);
-        for (var en : ws.entrySet()) if (en.getKey().owner.equals(j.owner)) en.getValue().target = null;
+        forgetPrey(j);
+        for (var en : ws.entrySet()) if (en.getKey().owner.equals(j.owner)) { en.getValue().target = null; en.getValue().prey = null; }
         tell(j.owner, msg);
     }
 
@@ -992,24 +1000,45 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         j.temps.clear();
     }
 
+    private void forgetPrey(Job j) {
+        hunted.values().removeIf(x -> x == j);
+        j.pq.clear();
+        j.pqueued.clear();
+    }
+
     /** Look down random columns around the build for natural blocks that give what we need. */
     private void gatherSearch(Job j) {
-        if (j.sources.isEmpty()) return;
         ThreadLocalRandom r = ThreadLocalRandom.current();
         int rad = c().getInt("gather.radius", 96), cx = (j.x1 + j.x2) / 2, cz = (j.z1 + j.z2) / 2;
+        if (j.age % 40 == 0 && j.pq.size() < 32 && c().getBoolean("gather.hunt-mobs", true) && Crafter.anyMob(j.raw.keySet())) {
+            Location mid = new Location(j.world, cx + 0.5, (j.world.getMinHeight() + j.world.getMaxHeight()) / 2.0, cz + 0.5);
+            double h = (j.world.getMaxHeight() - j.world.getMinHeight()) / 2.0 + 1;
+            for (org.bukkit.entity.LivingEntity le : j.world.getNearbyLivingEntities(mid, rad, h, rad)) {
+                if (j.pq.size() >= 32) break;
+                if (j.pqueued.contains(le.getUniqueId()) || hunted.containsKey(le.getUniqueId())) continue;
+                if (!Crafter.wanted(le, j.raw.keySet()) || !safeToKill(j, le)) continue;
+                j.pq.add(le.getUniqueId());
+                j.pqueued.add(le.getUniqueId());
+            }
+            if (j.age % 1200 == 0) j.pqueued.clear(); // look at skipped mobs again now and then
+        }
+        if (j.sources.isEmpty()) return;
         boolean overworld = j.world.getEnvironment() == World.Environment.NORMAL;
         for (int k = 0; k < c().getInt("gather.columns-per-tick", 8); k++) {
             int x = cx + r.nextInt(-rad, rad + 1), z = cz + r.nextInt(-rad, rad + 1);
             if (x >= j.x1 - 4 && x <= j.x2 + 4 && z >= j.z1 - 4 && z <= j.z2 + 4) continue; // never dig under the build
             if (!j.world.isChunkLoaded(x >> 4, z >> 4)) { j.world.getChunkAtAsync(x >> 4, z >> 4, true); continue; }
             int top = j.world.getHighestBlockYAt(x, z), found = 0;
-            for (int y = top; y > j.world.getMinHeight() && found < 6; y--) {
+            for (int y = top + 1; y > j.world.getMinHeight() && found < 6; y--) { // +1: flowers sit on top
                 Block b = j.world.getBlockAt(x, y, z);
                 Material m = b.getType();
                 if (!j.sources.contains(m)) continue;
                 long key = key(x, y, z);
                 if (j.gqueued.contains(key)) continue;
                 boolean log = Crafter.isLog(m);
+                if ((m == Material.SUGAR_CANE || m == Material.CACTUS || m == Material.BAMBOO || m == Material.KELP_PLANT || m == Material.KELP)
+                        && b.getRelative(BlockFace.DOWN).getType() != m && !(m == Material.KELP && b.getRelative(BlockFace.DOWN).getType() == Material.KELP_PLANT))
+                    continue; // leave the bottom piece so it grows back
                 if (log) { if (!isTree(b)) continue; }
                 else if (overworld && y > top - 4 && !Crafter.SURFACE_OK.contains(Crafter.itemFrom(m, j.raw.keySet()))) continue; // leave the surface alone
                 if (nearPlayerStuff(j, b)) continue;
@@ -1059,7 +1088,87 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         j.gq.addAll(logs);
     }
 
+    /** Never kill pets, named mobs, babies, leashed or penned animals, or the last 2 of a kind nearby. */
+    private boolean safeToKill(Job j, org.bukkit.entity.LivingEntity e) {
+        if (e instanceof Player || !e.isValid() || e.isDead() || e.isInvulnerable() || e.customName() != null) return false;
+        if (rod.pairOfBody(e.getUniqueId()) != null) return false;
+        if (e instanceof org.bukkit.entity.Tameable t && t.isTamed()) return false;
+        if (e.isLeashed() || e.isInsideVehicle() || !e.getPassengers().isEmpty()) return false;
+        if (e instanceof org.bukkit.entity.Ageable a && !a.isAdult()) return false;
+        if (e instanceof org.bukkit.entity.Monster || e instanceof org.bukkit.entity.Slime || e instanceof org.bukkit.entity.Ghast
+                || e instanceof org.bukkit.entity.Phantom || e instanceof org.bukkit.entity.Shulker) return true; // hostile: fine
+        Block feet = e.getLocation().getBlock();
+        if (feet.getX() >= j.x1 - 4 && feet.getX() <= j.x2 + 4 && feet.getZ() >= j.z1 - 4 && feet.getZ() <= j.z2 + 4) return false;
+        if (nearPlayerStuff(j, feet)) return false;
+        for (int dx = -4; dx <= 4; dx++) for (int dz = -4; dz <= 4; dz++) for (int dy = -1; dy <= 1; dy++) {
+            Material m = feet.getRelative(dx, dy, dz).getType();
+            if (Tag.FENCES.isTagged(m) || Tag.FENCE_GATES.isTagged(m) || Tag.WALLS.isTagged(m)) return false; // someone's pen
+        }
+        int same = 0;
+        for (org.bukkit.entity.LivingEntity o : e.getLocation().getNearbyLivingEntities(16))
+            if (o.getType() == e.getType() && !(o instanceof org.bukkit.entity.Ageable a && !a.isAdult()) && !hunted.containsKey(o.getUniqueId())) same++;
+        return same > 2; // leave 2 so they can breed
+    }
+
+    private boolean pickPrey(Job j, WS s, NullRod.Pair p) {
+        while (!j.pq.isEmpty()) {
+            UUID id = j.pq.poll();
+            if (hunted.containsKey(id)) continue;
+            if (!(Bukkit.getEntity(id) instanceof org.bukkit.entity.LivingEntity le) || !le.getWorld().equals(j.world)) continue;
+            if (!Crafter.wanted(le, j.raw.keySet()) || !safeToKill(j, le)) continue;
+            s.prey = le;
+            s.chase = 0;
+            hunted.put(id, j);
+            ItemStack sword = new ItemStack(Material.NETHERITE_SWORD);
+            if (p.body.getEquipment().getItemInMainHand().getType() != Material.NETHERITE_SWORD) p.body.getEquipment().setItemInMainHand(sword);
+            return true;
+        }
+        return false;
+    }
+
+    private void hunt(NullRod.Pair p, WS s, Job j) {
+        org.bukkit.entity.LivingEntity e = s.prey;
+        if (e == null || !e.isValid() || e.isDead() || !e.getWorld().equals(j.world) || ++s.chase > 20 * 45 || !Crafter.wanted(e, j.raw.keySet())) {
+            if (e != null && e.isValid() && !e.isDead()) hunted.remove(e.getUniqueId());
+            s.prey = null;
+            return;
+        }
+        long ck = ((long) (e.getLocation().getBlockX() >> 4) << 32) | ((e.getLocation().getBlockZ() >> 4) & 0xFFFFFFFFL);
+        if (j.chunks.add(ck)) j.world.addPluginChunkTicket((int) (ck >> 32), (int) ck, plugin);
+        Location el = e.getLocation();
+        Vector side = p.body.getLocation().toVector().subtract(el.toVector()).setY(0);
+        if (side.lengthSquared() < 0.01) side = new Vector(1, 0, 0);
+        Location goal = el.clone().add(side.normalize().multiply(1.5));
+        move(p, goal, e.getEyeLocation().toVector(), c().getDouble("speed", 0.6) * 1.5);
+        if (p.body.getLocation().distanceSquared(el) > 3.5 * 3.5 || s.chase % 8 != 0) return;
+        p.body.swingMainHand();
+        e.damage(c().getDouble("gather.mob-damage", 20.0), p.body);
+    }
+
+    /** A hunted mob died: its drops go straight to the linked chests. */
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onPreyDeath(org.bukkit.event.entity.EntityDeathEvent e) {
+        Job j = hunted.remove(e.getEntity().getUniqueId());
+        if (j == null || jobs.get(j.owner) != j) return;
+        org.bukkit.entity.Entity killer = e.getDamageSource().getCausingEntity();
+        if (killer == null || rod.pairOfBody(killer.getUniqueId()) == null) return; // someone else killed it: normal drops
+        List<ItemStack> drops = new ArrayList<>(e.getDrops());
+        e.getDrops().clear();
+        gathered(j, drops);
+        store(j, drops);
+    }
+
+    private void gathered(Job j, List<ItemStack> drops) {
+        for (ItemStack it : drops) {
+            Integer left = j.raw.get(it.getType());
+            if (left == null) continue;
+            if (left - it.getAmount() <= 0) j.raw.remove(it.getType()); else j.raw.put(it.getType(), left - it.getAmount());
+        }
+        j.sources = Crafter.sourcesFor(j.raw.keySet());
+    }
+
     private void gather(NullRod.Pair p, WS s, Job j, Player o, int i, int n) {
+        if (s.prey != null || (s.target == null && pickPrey(j, s, p))) { hunt(p, s, j); return; }
         if (s.target == null) {
             s.breakT = -1;
             while (!j.gq.isEmpty()) { Block b = j.gq.poll(); if (j.sources.contains(b.getType())) { s.target = b; break; } }
@@ -1087,12 +1196,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         boolean replant = Crafter.isLog(bt) && c().getBoolean("replant-trees", true) && Tag.DIRT.isTagged(b.getRelative(BlockFace.DOWN).getType());
         b.setType(Material.AIR, true);
         if (replant) replant(b, bt, drops);
-        for (ItemStack it : drops) {
-            Integer left = j.raw.get(it.getType());
-            if (left == null) continue;
-            if (left - it.getAmount() <= 0) j.raw.remove(it.getType()); else j.raw.put(it.getType(), left - it.getAmount());
-        }
-        j.sources = Crafter.sourcesFor(j.raw.keySet());
+        gathered(j, drops);
         j.broken++;
         store(j, drops);
     }
@@ -1422,7 +1526,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         dismissGatherers(j);
         for (long k : j.chunks) j.world.removePluginChunkTicket((int) (k >> 32), (int) k, plugin);
         if (reAddOtherTickets != null) reAddOtherTickets.run(); // /chunkload areas keep their tickets
-        for (var en : ws.entrySet()) if (en.getKey().owner.equals(owner)) { en.getValue().target = null; en.getValue().item = null; en.getValue().entry = -1; }
+        forgetPrey(j);
+        for (var en : ws.entrySet()) if (en.getKey().owner.equals(owner)) { en.getValue().target = null; en.getValue().item = null; en.getValue().entry = -1; en.getValue().prey = null; }
         if (!j.pending.isEmpty()) {
             Player o = Bukkit.getPlayer(owner);
             if (o != null) for (ItemStack it : j.pending) o.getWorld().dropItemNaturally(o.getLocation(), it);
@@ -1487,8 +1592,9 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                             + ", " + solid + " blocks, " + pl.pal.size() + " block types, " + (System.currentTimeMillis() - t) + " ms");
                 } catch (Exception ex) { s.sendMessage("[workers] FAIL " + f.getName() + ": " + ex); }
             }
-            for (String t : new String[]{"STONE_BRICKS:64", "GLASS:32", "OAK_STAIRS:20", "SPRUCE_PLANKS:40", "TORCH:16",
-                    "SMOOTH_STONE_SLAB:12", "IRON_BLOCK:2", "POLISHED_ANDESITE:30", "LANTERN:4", "WHITE_WOOL:10"}) {
+            for (String t : new String[]{"STONE_BRICKS:64", "GLASS:32", "OAK_STAIRS:20", "TORCH:16", "IRON_BLOCK:2",
+                    "LANTERN:4", "WHITE_WOOL:10", "RED_WOOL:16", "BLUE_WOOL:8", "YELLOW_CONCRETE:20", "SLIME_BLOCK:2",
+                    "BOOKSHELF:3", "TNT:2", "RED_BED:1", "PRISMARINE_BRICKS:8", "SEA_LANTERN:2", "GLOWSTONE:4", "CYAN_STAINED_GLASS:16"}) {
                 String[] q = t.split(":");
                 Map<Material, Integer> raw = new LinkedHashMap<>(), cant = new LinkedHashMap<>();
                 Crafter.plan(Material.valueOf(q[0]), Integer.parseInt(q[1]), new HashMap<>(), raw, cant, 0, new HashSet<>(), new int[]{20000});
