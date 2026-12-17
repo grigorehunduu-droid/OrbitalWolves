@@ -1,6 +1,9 @@
 package winter.orbitalwolves;
 
+import java.io.File;
 import java.util.ArrayDeque;
+import org.bukkit.block.structure.Mirror;
+import org.bukkit.block.structure.StructureRotation;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumSet;
@@ -62,7 +65,7 @@ import org.bukkit.util.Vector;
  */
 final class Workers implements Listener, CommandExecutor, TabCompleter {
 
-    enum Kind { DIG, TRENCH, MINE, CHOP, FARM, COLLECT }
+    enum Kind { DIG, TRENCH, MINE, CHOP, FARM, COLLECT, BUILD }
 
     static final class Job {
         final UUID owner;
@@ -84,6 +87,15 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         boolean paused;
         long broken, total;
         int age, idle, loopWait;
+        // building a schematic
+        Schematics.Plan plan;
+        int ox, oy, oz;
+        long[] order;
+        int phase, ord, inFlight, skipped, placed;   // phase 0 = clear (top-down), 1 = place (bottom-up)
+        final ArrayDeque<Integer> bq = new ArrayDeque<>();
+        final List<Integer> waiting = new ArrayList<>();
+        final Map<Material, Integer> missing = new LinkedHashMap<>();
+        boolean needMats;
 
         Job(UUID owner, Kind kind, World w, int x1, int y1, int z1, int x2, int y2, int z2, int edge, Location center, int radius) {
             this.owner = owner; this.kind = kind; this.world = w;
@@ -114,6 +126,20 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         Block target;
         Item item;
         int breakT = -1;
+        int entry = -1, phase;
+    }
+
+    /** A schematic waiting for /worker build confirm, shown as a glowing box. */
+    static final class Preview {
+        Schematics.Raw raw;
+        String name;
+        World world;
+        StructureRotation rot = StructureRotation.NONE;
+        Mirror mir = Mirror.NONE;
+        Map<String, Schematics.RegionOverride> ov;
+        Schematics.Plan plan;
+        int ox, oy, oz, age;
+        boolean litematica;
     }
 
     private static final Set<Material> NEVER = EnumSet.noneOf(Material.class);
@@ -153,6 +179,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     private final Map<NullRod.Pair, WS> ws = new HashMap<>();
     private final Map<UUID, Location> pos1 = new HashMap<>(), pos2 = new HashMap<>();
     private final Map<UUID, Long> cooldown = new HashMap<>();
+    private final Map<UUID, Preview> previews = new HashMap<>();
     private int ticks;
 
     Workers(OrbitalWolves plugin, NullRod rod, Runnable reAddOtherTickets) {
@@ -286,7 +313,15 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             Job j = jobs.get(en.getKey().owner);
             if (j != null && en.getValue().target != null) j.queue.addFirst(en.getValue().target);
             if (j != null && en.getValue().item != null) j.claimedItems.remove(en.getValue().item.getUniqueId());
+            if (j != null && en.getValue().entry >= 0) { j.bq.addFirst(en.getValue().entry); j.inFlight--; }
             it.remove();
+        }
+        if (ticks % 20 == 0) for (var en : new ArrayList<>(previews.entrySet())) {
+            Preview v = en.getValue();
+            Player o = Bukkit.getPlayer(en.getKey());
+            if ((v.age += 20) > 20 * 60 * 10 || o == null) { previews.remove(en.getKey()); continue; }
+            if (o.getWorld().equals(v.world)) box(o, v.ox + v.plan.minX, v.oy + v.plan.minY, v.oz + v.plan.minZ,
+                    v.ox + v.plan.maxX + 1, v.oy + v.plan.maxY + 1, v.oz + v.plan.maxZ + 1);
         }
         for (Job j : new ArrayList<>(jobs.values())) {
             j.age++;
@@ -312,8 +347,26 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                     if (i.getPickupDelay() < 1000 && i.getTicksLived() > 20) found.add(i);
                 j.items = found;
             }
+            if (j.kind == Kind.BUILD) {
+                if (j.needMats && j.age % 100 == 0) {
+                    boolean got = false;
+                    for (Material m : j.missing.keySet()) if (have(j.owner, m) > 0) { got = true; break; }
+                    if (got) {
+                        j.bq.addAll(j.waiting);
+                        j.waiting.clear();
+                        j.missing.clear();
+                        j.needMats = false;
+                        tell(j.owner, "Got new materials - building again.");
+                    }
+                }
+                if (!j.needMats && j.phase == 1 && j.ord >= j.order.length && j.bq.isEmpty() && j.inFlight == 0) {
+                    if (!j.waiting.isEmpty()) { j.needMats = true; tell(j.owner, missingText(j)); }
+                    else stopJob(j.owner, "Build done! " + j.plan.name + ": placed " + j.placed + " blocks"
+                            + (j.skipped > 0 ? ", " + j.skipped + " spots blocked by bedrock/unbreakable blocks" : "") + ".");
+                }
+            }
             // whole job done?
-            if (j.kind != Kind.COLLECT && j.scanDone && j.queue.isEmpty()) {
+            if (j.kind != Kind.COLLECT && j.kind != Kind.BUILD && j.scanDone && j.queue.isEmpty()) {
                 boolean busy = false;
                 for (NullRod.Pair p : crew) { WS s = ws.get(p); if (s != null && s.target != null) busy = true; }
                 if (!busy) {
@@ -335,7 +388,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 NullRod.Pair p = crew.get(i);
                 WS s = ws.computeIfAbsent(p, k -> new WS());
                 try {
-                    if (j == null || j.paused) follow(p, o, i, crew.size());
+                    if (j == null || j.paused || j.needMats) follow(p, o, i, crew.size());
+                    else if (j.kind == Kind.BUILD) build(p, s, j, o, i, crew.size());
                     else if (j.kind == Kind.COLLECT) collect(p, s, j);
                     else work(p, s, j, o, i, crew.size());
                 } catch (Throwable ex) {
@@ -377,6 +431,11 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         if (!stillValid(j, b)) return;
         List<ItemStack> drops = brk(j, b, p);
         j.broken++;
+        store(j, drops);
+    }
+
+    /** Loot into chests; if there is no room, pause the job. */
+    private void store(Job j, List<ItemStack> drops) {
         List<ItemStack> left = deposit(j.owner, drops);
         if (!left.isEmpty()) {
             j.pending.addAll(left);
@@ -530,7 +589,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             case MINE -> j.want.contains(m);
             case CHOP -> isLog(m) && isTree(b);
             case FARM -> ripe(b);
-            case COLLECT -> false;
+            case COLLECT, BUILD -> false;
         };
     }
 
@@ -543,7 +602,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             case MINE -> j.want.contains(m);
             case CHOP -> isLog(m);
             case FARM -> ripe(b);
-            case COLLECT -> false;
+            case COLLECT, BUILD -> false;
         };
     }
 
@@ -623,6 +682,425 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         for (ItemStack it : drops) if (it != null && it.getType() == m && it.getAmount() > 0) { it.setAmount(it.getAmount() - 1); return; }
     }
 
+    // ================================================================ building schematics
+
+    private Block at(Job j, int e) { return j.world.getBlockAt(j.ox + j.plan.x[e], j.oy + j.plan.y[e], j.oz + j.plan.z[e]); }
+
+    private static boolean clearable(Material m) { return !NEVER.contains(m) && m.getHardness() >= 0; }
+
+    /** Does this spot still need work in this phase? */
+    private boolean needs(Job j, int e, int phase) {
+        Block b = at(j, e);
+        BlockData d = j.plan.pal.get(j.plan.p[e]);
+        Material cur = b.getType();
+        if (phase == 0) {
+            if (cur.isAir() || cur == d.getMaterial()) return false;
+            return b.isLiquid() || clearable(cur);
+        }
+        if (d.getMaterial().isAir()) return false;
+        return !b.getBlockData().equals(d);
+    }
+
+    private int nextBuild(Job j) {
+        while (!j.bq.isEmpty()) {
+            int e = j.bq.poll();
+            if (needs(j, e, j.phase)) return e;
+        }
+        int budget = c().getInt("scan-per-tick", 6000);
+        while (budget-- > 0) {
+            if (j.ord >= j.order.length) {
+                if (j.phase == 0 && j.inFlight == 0) { j.phase = 1; j.ord = 0; continue; }
+                return -1;
+            }
+            int e = (int) (j.phase == 0 ? j.order[j.order.length - 1 - j.ord] : j.order[j.ord]);
+            int wx = j.ox + j.plan.x[e], wz = j.oz + j.plan.z[e];
+            if (!j.world.isChunkLoaded(wx >> 4, wz >> 4)) { j.world.getChunkAtAsync(wx >> 4, wz >> 4); return -1; }
+            j.ord++;
+            if (needs(j, e, j.phase)) return e;
+        }
+        return -1;
+    }
+
+    private void build(NullRod.Pair p, WS s, Job j, Player o, int i, int n) {
+        if (s.entry < 0) {
+            s.breakT = -1;
+            s.entry = nextBuild(j);
+            if (s.entry < 0) { if (j.phase == 1 && j.ord >= j.order.length) follow(p, o, i, n); return; }
+            j.inFlight++;
+            s.phase = j.phase;
+            ItemStack show = s.phase == 0 ? toolFor(at(j, s.entry).getType(), Kind.DIG) : null;
+            if (show == null) { Material m = need(j.plan.pal.get(j.plan.p[s.entry])); if (m != null) show = new ItemStack(m); }
+            if (show != null && p.body.getEquipment().getItemInMainHand().getType() != show.getType()) p.body.getEquipment().setItemInMainHand(show);
+        }
+        Block b = at(j, s.entry);
+        if (!move(p, b.getLocation().add(0.5, 1, 0.5), b.getLocation().add(0.5, 0.5, 0.5).toVector(), c().getDouble("speed", 0.6))) return;
+        if (s.breakT < 0) s.breakT = Math.max(1, s.phase == 0 ? c().getInt("break-ticks", 4) : c().getInt("place-ticks", 2));
+        if (s.breakT % 2 == 0) p.body.swingMainHand();
+        if (--s.breakT > 0) return;
+        int e = s.entry;
+        s.entry = -1;
+        j.inFlight--;
+        if (!needs(j, e, s.phase)) return;
+        if (s.phase == 0) clearBlock(j, b, p);
+        else placeAt(j, e, b, p);
+    }
+
+    /** Break whatever is in the way; chest contents and the block itself go to your chests. */
+    private void clearBlock(Job j, Block b, NullRod.Pair p) {
+        if (b.isLiquid()) { b.setType(Material.AIR, false); return; }
+        List<ItemStack> drops = new ArrayList<>();
+        BlockState st = b.getState(false);
+        if (st instanceof org.bukkit.block.ShulkerBox sb) {
+            ItemStack it = new ItemStack(b.getType());
+            if (it.getItemMeta() instanceof org.bukkit.inventory.meta.BlockStateMeta bm) { bm.setBlockState(sb); it.setItemMeta(bm); }
+            drops.add(it);
+        } else {
+            if (st instanceof InventoryHolder h) {
+                for (ItemStack it : h.getInventory().getContents()) if (it != null && !it.getType().isAir()) drops.add(it.clone());
+                h.getInventory().clear();
+            }
+            drops.addAll(b.getDrops(toolFor(b.getType(), Kind.DIG), p.body));
+        }
+        BlockData bd = b.getBlockData();
+        Location fx = b.getLocation().add(0.5, 0.5, 0.5);
+        b.getWorld().spawnParticle(Particle.BLOCK, fx, 14, 0.3, 0.3, 0.3, bd);
+        b.getWorld().playSound(fx, bd.getSoundGroup().getBreakSound(), 0.7f, 1f);
+        b.setType(Material.AIR, true);
+        j.broken++;
+        store(j, drops);
+    }
+
+    private void placeAt(Job j, int e, Block b, NullRod.Pair p) {
+        BlockData d = j.plan.pal.get(j.plan.p[e]);
+        Material cur = b.getType();
+        if (cur == d.getMaterial()) { b.setBlockData(d, false); return; } // right block, wrong direction: just turn it
+        if (!cur.isAir() && !b.isLiquid()) {
+            if (!clearable(cur)) { j.skipped++; return; }
+            clearBlock(j, b, p);
+        }
+        Material m = need(d);
+        int cnt = d instanceof org.bukkit.block.data.type.Slab sl && sl.getType() == org.bukkit.block.data.type.Slab.Type.DOUBLE ? 2 : 1;
+        if (m != null && !take(j.owner, m, cnt)) {
+            j.waiting.add(e);
+            j.missing.merge(m, cnt, Integer::sum);
+            return;
+        }
+        b.setBlockData(d, false);
+        j.placed++;
+        b.getWorld().playSound(b.getLocation().add(0.5, 0.5, 0.5), d.getSoundGroup().getPlaceSound(), 0.7f, 1f);
+    }
+
+    /** The item a block costs (null = free: air, water, lava, top half of doors/flowers, bed heads...). */
+    static Material need(BlockData d) {
+        Material m = d.getMaterial();
+        if (m.isAir() || m == Material.WATER || m == Material.LAVA || m == Material.BUBBLE_COLUMN
+                || m == Material.PISTON_HEAD || m == Material.MOVING_PISTON || m == Material.FIRE || m == Material.SOUL_FIRE
+                || m == Material.NETHER_PORTAL || m == Material.END_PORTAL || m == Material.END_GATEWAY) return null;
+        if (d instanceof org.bukkit.block.data.Bisected bi && bi.getHalf() == org.bukkit.block.data.Bisected.Half.TOP
+                && !(d instanceof org.bukkit.block.data.type.Stairs) && !(d instanceof org.bukkit.block.data.type.TrapDoor)) return null;
+        if (d instanceof org.bukkit.block.data.type.Bed bed && bed.getPart() == org.bukkit.block.data.type.Bed.Part.HEAD) return null;
+        Material item;
+        try { item = d.getPlacementMaterial(); } catch (Throwable ex) { item = m; }
+        return item == null || item.isAir() || !item.isItem() ? null : item;
+    }
+
+    private int have(UUID owner, Material m) {
+        int n = 0;
+        for (Block b : chests(owner)) if (b.getState(false) instanceof Container con)
+            for (ItemStack it : con.getInventory().getContents()) if (it != null && it.getType() == m) n += it.getAmount();
+        return n;
+    }
+
+    private boolean take(UUID owner, Material m, int cnt) {
+        if (have(owner, m) < cnt) return false;
+        int left = cnt;
+        for (Block b : chests(owner)) {
+            if (!(b.getState(false) instanceof Container con)) continue;
+            var inv = con.getInventory();
+            for (int i = 0; i < inv.getSize() && left > 0; i++) {
+                ItemStack it = inv.getItem(i);
+                if (it == null || it.getType() != m) continue;
+                int t = Math.min(left, it.getAmount());
+                it.setAmount(it.getAmount() - t);
+                inv.setItem(i, it.getAmount() > 0 ? it : null);
+                left -= t;
+            }
+            if (left == 0) return true;
+        }
+        return left == 0;
+    }
+
+    private String missingText(Job j) {
+        List<Map.Entry<Material, Integer>> l = new ArrayList<>(j.missing.entrySet());
+        l.sort((a, b) -> b.getValue() - a.getValue());
+        StringBuilder sb = new StringBuilder("Need more materials to finish " + j.plan.name + ": ");
+        for (int i = 0; i < Math.min(12, l.size()); i++) sb.append(i > 0 ? ", " : "").append(l.get(i).getValue()).append(' ').append(l.get(i).getKey().name().toLowerCase(Locale.ROOT));
+        if (l.size() > 12) sb.append(" and ").append(l.size() - 12).append(" more");
+        return sb.append(". Put them in a linked chest - the workers continue by themselves.").toString();
+    }
+
+    // ---------------------------------------------------------------- files
+
+    private File mcFolder() {
+        String s = c().getString("litematica-folder", "");
+        File f = s == null || s.isBlank() ? new File(System.getProperty("user.home"), "AppData/Roaming/.minecraft") : new File(s);
+        return f.isDirectory() ? f : null;
+    }
+
+    private List<File> folders() {
+        List<File> out = new ArrayList<>();
+        File own = new File(plugin.getDataFolder(), "schematics");
+        own.mkdirs();
+        out.add(own);
+        out.add(new File(plugin.getDataFolder().getParentFile(), "WorldEdit/schematics"));
+        File mc = mcFolder();
+        if (mc != null) out.add(new File(mc, "schematics"));
+        return out;
+    }
+
+    private Map<String, File> files() {
+        Map<String, File> out = new LinkedHashMap<>();
+        for (File dir : folders()) {
+            if (!dir.isDirectory()) continue;
+            try (var st = java.nio.file.Files.walk(dir.toPath(), 4)) {
+                st.map(java.nio.file.Path::toFile).filter(File::isFile).forEach(f -> {
+                    String n = f.getName().toLowerCase(Locale.ROOT);
+                    if (n.endsWith(".litematic") || n.endsWith(".schem") || n.endsWith(".nbt")) out.putIfAbsent(n, f);
+                });
+            } catch (Exception ignored) { }
+        }
+        return out;
+    }
+
+    private File findFile(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        if (n.contains("/") || n.contains("\\") || n.contains("..")) return null;
+        Map<String, File> all = files();
+        for (String ext : new String[]{"", ".litematic", ".schem", ".nbt"}) if (all.containsKey(n + ext)) return all.get(n + ext);
+        return null;
+    }
+
+    /** Read the file off the main thread, then turn it into blocks on the main thread. */
+    private void loadThen(Player p, File f, java.util.function.Consumer<Schematics.Raw> then) {
+        p.sendMessage("§7Loading " + f.getName() + "...");
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            Map<String, Object> root;
+            try { root = Schematics.readNbt(f); }
+            catch (Exception ex) { Bukkit.getScheduler().runTask(plugin, () -> p.sendMessage("§cCan't read " + f.getName() + ": " + ex.getMessage())); return; }
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                try {
+                    Schematics.Raw raw = Schematics.parse(f.getName(), root);
+                    if (raw.blocks() > c().getLong("max-build-blocks", 3_000_000)) { p.sendMessage("§cThat build is too big."); return; }
+                    if (p.isOnline()) then.accept(raw);
+                } catch (Exception ex) { p.sendMessage("§cCan't read " + f.getName() + ": " + ex.getMessage()); }
+            });
+        });
+    }
+
+    private static StructureRotation facingRot(Player p) {
+        return switch (p.getFacing()) {
+            case WEST -> StructureRotation.CLOCKWISE_90;
+            case NORTH -> StructureRotation.CLOCKWISE_180;
+            case EAST -> StructureRotation.COUNTERCLOCKWISE_90;
+            default -> StructureRotation.NONE;
+        };
+    }
+
+    private void showPreview(Player p, Preview v) {
+        previews.put(p.getUniqueId(), v);
+        Schematics.Plan pl = v.plan;
+        p.sendMessage("§b" + v.name + "§7: " + (pl.maxX - pl.minX + 1) + " x " + (pl.maxZ - pl.minZ + 1) + " wide, "
+                + (pl.maxY - pl.minY + 1) + " tall, " + pl.n + " spots. Corner at " + (v.ox + pl.minX) + " " + (v.oy + pl.minY) + " " + (v.oz + pl.minZ) + ".");
+        p.sendMessage("§7The glowing box shows where it goes. §b/worker build confirm §7to start"
+                + (v.litematica ? "" : ", §b/worker build rotate§7, §b/worker build move <x> <y> <z>§7") + ", §b/worker build materials§7, §b/worker build cancel");
+    }
+
+    private void previewInFront(Player p, Schematics.Raw raw) {
+        Preview v = new Preview();
+        v.raw = raw;
+        v.name = raw.file;
+        v.world = p.getWorld();
+        v.rot = facingRot(p);
+        v.plan = Schematics.place(raw, raw.file, v.rot, v.mir, null);
+        if (v.plan.n == 0) { p.sendMessage("§cThat file has no blocks this server knows."); return; }
+        Vector fwd = p.getFacing().getDirection();
+        int depth = Math.abs(fwd.getBlockZ()) > 0 ? v.plan.maxZ - v.plan.minZ + 1 : v.plan.maxX - v.plan.minX + 1;
+        Location l = p.getLocation();
+        int cx = l.getBlockX() + fwd.getBlockX() * (depth / 2 + 2), cz = l.getBlockZ() + fwd.getBlockZ() * (depth / 2 + 2);
+        v.ox = cx - (v.plan.minX + v.plan.maxX) / 2;
+        v.oz = cz - (v.plan.minZ + v.plan.maxZ) / 2;
+        v.oy = l.getBlockY() - v.plan.minY;
+        showPreview(p, v);
+    }
+
+    /** Find the ghost you placed with the Litematica mod (it's saved on this PC when you leave the server). */
+    private void litematica(Player p, String want) {
+        File mc = mcFolder();
+        File dir = mc == null ? null : new File(mc, "config/litematica");
+        if (dir == null || !dir.isDirectory()) { p.sendMessage("§cCan't find Litematica on the server PC. It only works for the player who plays on that PC."); return; }
+        String dim = p.getWorld().getKey().toString().replace(':', '_');
+        File[] cands = dir.listFiles((d, n) -> n.startsWith("litematica_") && n.endsWith("_dim_" + dim + ".json"));
+        if (cands == null) cands = new File[0];
+        java.util.Arrays.sort(cands, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        for (File f : cands) {
+            com.google.gson.JsonArray arr;
+            try {
+                var root = com.google.gson.JsonParser.parseString(java.nio.file.Files.readString(f.toPath())).getAsJsonObject();
+                if (!root.has("placements") || !root.get("placements").isJsonObject()) continue;
+                arr = root.getAsJsonObject("placements").getAsJsonArray("placements");
+            } catch (Exception ex) { continue; }
+            if (arr == null || arr.isEmpty()) continue;
+            List<com.google.gson.JsonObject> list = new ArrayList<>();
+            for (var el : arr) {
+                var o = el.getAsJsonObject();
+                if (o.has("enabled") && !o.get("enabled").getAsBoolean()) continue;
+                if (want == null || str(o, "name").toLowerCase(Locale.ROOT).contains(want.toLowerCase(Locale.ROOT))) list.add(o);
+            }
+            if (list.isEmpty()) continue;
+            if (list.size() > 1) {
+                p.sendMessage("§bYou have " + list.size() + " Litematica placements. Pick one:");
+                for (var o : list) p.sendMessage("§b/worker build litematica " + str(o, "name").replace(' ', '_'));
+                return;
+            }
+            var pl = list.get(0);
+            var org = pl.getAsJsonArray("origin");
+            File schem = new File(str(pl, "schematic"));
+            if (!schem.isFile() || !schem.getName().toLowerCase(Locale.ROOT).endsWith(".litematic")) { p.sendMessage("§cThe schematic file is missing: " + schem.getName()); return; }
+            Map<String, Schematics.RegionOverride> ov = new HashMap<>();
+            if (pl.has("placements") && pl.get("placements").isJsonArray()) for (var el : pl.getAsJsonArray("placements")) {
+                var o = el.getAsJsonObject();
+                if (!o.has("placement")) continue;
+                var sp = o.getAsJsonObject("placement");
+                var pos = sp.getAsJsonArray("pos");
+                ov.put(str(o, "name"), new Schematics.RegionOverride(pos.get(0).getAsInt(), pos.get(1).getAsInt(), pos.get(2).getAsInt(),
+                        rot(str(sp, "rotation")), mir(str(sp, "mirror")), !sp.has("enabled") || sp.get("enabled").getAsBoolean()));
+            }
+            long mins = (System.currentTimeMillis() - f.lastModified()) / 60000;
+            String pname = str(pl, "name");
+            loadThen(p, schem, raw -> {
+                Preview v = new Preview();
+                v.raw = raw;
+                v.name = pname.isBlank() ? raw.file : pname;
+                v.world = p.getWorld();
+                v.rot = rot(str(pl, "rotation"));
+                v.mir = mir(str(pl, "mirror"));
+                v.ov = ov;
+                v.litematica = true;
+                v.ox = org.get(0).getAsInt();
+                v.oy = org.get(1).getAsInt();
+                v.oz = org.get(2).getAsInt();
+                v.plan = Schematics.place(raw, v.name, v.rot, v.mir, ov);
+                if (v.plan.n == 0) { p.sendMessage("§cThat schematic has no blocks this server knows."); return; }
+                p.sendMessage("§bFound your Litematica ghost §f" + v.name + "§b (saved " + mins + " min ago). It should line up with your ghost.");
+                showPreview(p, v);
+            });
+            return;
+        }
+        p.sendMessage("§cNo Litematica ghost found for this world. Litematica only saves it when you leave the server:");
+        p.sendMessage("§7place your ghost, leave and rejoin, then §b/worker build litematica §7again.");
+    }
+
+    private static String str(com.google.gson.JsonObject o, String k) {
+        return o.has(k) && o.get(k).isJsonPrimitive() ? o.get(k).getAsString() : "";
+    }
+
+    private static StructureRotation rot(String s) {
+        try { return StructureRotation.valueOf(s.toUpperCase(Locale.ROOT)); } catch (Exception ex) { return StructureRotation.NONE; }
+    }
+
+    private static Mirror mir(String s) {
+        try { return Mirror.valueOf(s.toUpperCase(Locale.ROOT)); } catch (Exception ex) { return Mirror.NONE; }
+    }
+
+    private void buildCmd(Player p, String[] a) {
+        UUID me = p.getUniqueId();
+        String sub = a.length > 1 ? a[1].toLowerCase(Locale.ROOT) : "list";
+        Preview v = previews.get(me);
+        switch (sub) {
+            case "list" -> {
+                Map<String, File> all = files();
+                p.sendMessage("§bSchematics (" + all.size() + "): §f" + (all.isEmpty() ? "none" : String.join(", ", all.values().stream().map(File::getName).toList())));
+                p.sendMessage("§7Add files: upload them on the map website, or put them in plugins/OrbitalWolves/schematics. Build one: §b/worker build <name>§7, or your Litematica ghost: §b/worker build litematica");
+            }
+            case "litematica" -> litematica(p, a.length > 2 ? a[2].replace('_', ' ') : null);
+            case "rotate" -> {
+                if (v == null) { p.sendMessage("§cNothing to rotate - load a build first."); return; }
+                int cx = v.ox + (v.plan.minX + v.plan.maxX) / 2, cz = v.oz + (v.plan.minZ + v.plan.maxZ) / 2;
+                v.rot = switch (v.rot) {
+                    case NONE -> StructureRotation.CLOCKWISE_90;
+                    case CLOCKWISE_90 -> StructureRotation.CLOCKWISE_180;
+                    case CLOCKWISE_180 -> StructureRotation.COUNTERCLOCKWISE_90;
+                    default -> StructureRotation.NONE;
+                };
+                v.plan = Schematics.place(v.raw, v.name, v.rot, v.mir, v.ov);
+                v.ox = cx - (v.plan.minX + v.plan.maxX) / 2;
+                v.oz = cz - (v.plan.minZ + v.plan.maxZ) / 2;
+                v.age = 0;
+                p.sendMessage("§bTurned 90 degrees.");
+            }
+            case "move" -> {
+                if (v == null) { p.sendMessage("§cNothing to move - load a build first."); return; }
+                try {
+                    v.ox += Integer.parseInt(a[2]); v.oy += Integer.parseInt(a[3]); v.oz += Integer.parseInt(a[4]);
+                    v.age = 0;
+                    p.sendMessage("§bMoved. Corner now at " + (v.ox + v.plan.minX) + " " + (v.oy + v.plan.minY) + " " + (v.oz + v.plan.minZ));
+                } catch (Exception ex) { p.sendMessage("§cUse: /worker build move <x> <y> <z>  (example: /worker build move 0 -1 0)"); }
+            }
+            case "cancel" -> { previews.remove(me); p.sendMessage("§7Build preview removed."); }
+            case "materials" -> {
+                Schematics.Plan pl = v != null ? v.plan : (jobs.get(me) != null && jobs.get(me).plan != null ? jobs.get(me).plan : null);
+                if (pl == null) { p.sendMessage("§cLoad a build first."); return; }
+                Map<Material, Integer> need = new HashMap<>();
+                for (int i = 0; i < pl.n; i++) {
+                    BlockData d = pl.pal.get(pl.p[i]);
+                    Material m = need(d);
+                    if (m != null) need.merge(m, d instanceof org.bukkit.block.data.type.Slab sl && sl.getType() == org.bukkit.block.data.type.Slab.Type.DOUBLE ? 2 : 1, Integer::sum);
+                }
+                List<Map.Entry<Material, Integer>> l = new ArrayList<>(need.entrySet());
+                Map<Material, Integer> haveMap = new HashMap<>();
+                for (var e : l) haveMap.put(e.getKey(), have(me, e.getKey()));
+                l.sort((x, y) -> (y.getValue() - haveMap.get(y.getKey())) - (x.getValue() - haveMap.get(x.getKey())));
+                int total = 0, short_ = 0;
+                for (var e : l) { total += e.getValue(); short_ += Math.max(0, e.getValue() - haveMap.get(e.getKey())); }
+                p.sendMessage("§bMaterials for " + pl.name + ": §f" + total + " items, " + l.size() + " kinds. §7In your linked chests now, still missing: §f" + short_);
+                for (int i = 0; i < Math.min(15, l.size()); i++) {
+                    var e = l.get(i);
+                    int h = haveMap.get(e.getKey());
+                    p.sendMessage((h >= e.getValue() ? "§a" : "§c") + e.getKey().name().toLowerCase(Locale.ROOT) + "§7: need " + e.getValue() + ", have " + h);
+                }
+                if (l.size() > 15) p.sendMessage("§7... and " + (l.size() - 15) + " more kinds.");
+                p.sendMessage("§7(Blocks already in the right place in the world are not taken from the chests.)");
+            }
+            case "confirm" -> {
+                if (v == null) { p.sendMessage("§cNothing to build - load a build first: §b/worker build <name>§c or §b/worker build litematica"); return; }
+                if (!v.world.equals(p.getWorld())) { p.sendMessage("§cGo to the world the build is in first."); return; }
+                Schematics.Plan pl = v.plan;
+                Job j = new Job(me, Kind.BUILD, v.world, v.ox + pl.minX, v.oy + pl.minY, v.oz + pl.minZ, v.ox + pl.maxX, v.oy + pl.maxY, v.oz + pl.maxZ, 1, null, 0);
+                j.plan = pl;
+                j.ox = v.ox; j.oy = v.oy; j.oz = v.oz;
+                j.order = new long[pl.n];
+                for (int i = 0; i < pl.n; i++) j.order[i] = ((long) (pl.y[i] + 4096) << 32) | i;
+                java.util.Arrays.sort(j.order);
+                j.total = pl.n;
+                previews.remove(me);
+                startJob(p, j);
+                p.sendMessage("§bWorker Nulls: building §f" + pl.name + "§b. First they clear the spot (top-down, loot to your chests), then build bottom-up with blocks from your linked chests.");
+            }
+            default -> {
+                File f = findFile(a[1]);
+                if (f == null) { p.sendMessage("§cNo file called " + a[1] + ". See §b/worker build list"); return; }
+                loadThen(p, f, raw -> previewInFront(p, raw));
+            }
+        }
+    }
+
+    private void box(Player p, int x1, int y1, int z1, int x2, int y2, int z2) {
+        double step = Math.max(0.5, ((x2 - x1) + (y2 - y1) + (z2 - z1)) * 4 / 400.0);
+        for (double x = x1; x <= x2; x += step) for (int y : new int[]{y1, y2}) for (int z : new int[]{z1, z2}) dust(p, x, y, z);
+        for (double y = y1; y <= y2; y += step) for (int x : new int[]{x1, x2}) for (int z : new int[]{z1, z2}) dust(p, x, y, z);
+        for (double z = z1; z <= z2; z += step) for (int x : new int[]{x1, x2}) for (int y : new int[]{y1, y2}) dust(p, x, y, z);
+    }
+
     // ================================================================ chests
 
     private List<Block> chests(UUID owner) {
@@ -683,7 +1161,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         if (j == null) return;
         for (long k : j.chunks) j.world.removePluginChunkTicket((int) (k >> 32), (int) k, plugin);
         if (reAddOtherTickets != null) reAddOtherTickets.run(); // /chunkload areas keep their tickets
-        for (var en : ws.entrySet()) if (en.getKey().owner.equals(owner)) { en.getValue().target = null; en.getValue().item = null; }
+        for (var en : ws.entrySet()) if (en.getKey().owner.equals(owner)) { en.getValue().target = null; en.getValue().item = null; en.getValue().entry = -1; }
         if (!j.pending.isEmpty()) {
             Player o = Bukkit.getPlayer(owner);
             if (o != null) for (ItemStack it : j.pending) o.getWorld().dropItemNaturally(o.getLocation(), it);
@@ -706,6 +1184,9 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             case CHOP -> j.broken + " logs chopped";
             case FARM -> j.broken + " crops harvested";
             case COLLECT -> j.broken + " item stacks collected";
+            case BUILD -> j.plan.name + " - " + (j.needMats ? "WAITING FOR MATERIALS (/worker build materials)"
+                    : j.phase == 0 ? "clearing " + (j.ord * 100L / Math.max(1, j.order.length)) + "%"
+                    : "building " + (j.ord * 100L / Math.max(1, j.order.length)) + "%, " + j.placed + " placed");
         };
         return Component.text("Workers: " + what + " - " + prog + (j.paused ? " (PAUSED: no room)" : ""), NamedTextColor.AQUA);
     }
@@ -713,7 +1194,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     // ================================================================ /worker
 
     private static final List<String> SUBS = List.of("pos1", "pos2", "dig", "trench", "mine", "chop", "farm", "collect",
-            "stop", "chest", "trash", "status", "rod", "help");
+            "build", "stop", "chest", "trash", "status", "rod", "help");
 
     @Override
     public boolean onCommand(CommandSender s, Command cmd, String label, String[] a) {
@@ -727,6 +1208,23 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             if (size.equals("all")) for (String z : sizes().keySet()) t.getInventory().addItem(rodItem(z));
             else t.getInventory().addItem(rodItem(size));
             s.sendMessage("§bGave Worker Null Rod (" + size + ") to " + t.getName() + ".");
+            return true;
+        }
+        if (sub.equals("test") && s.hasPermission("orbitalwolves.nullrod")) { // check that schematic files read correctly
+            Map<String, File> all = files();
+            s.sendMessage("[workers] " + all.size() + " schematic file(s) found in " + folders().size() + " folder(s)");
+            for (File f : all.values()) {
+                try {
+                    long t = System.currentTimeMillis();
+                    Schematics.Raw raw = Schematics.load(f);
+                    Schematics.Plan pl = Schematics.place(raw, f.getName(), StructureRotation.NONE, Mirror.NONE, null);
+                    int solid = 0;
+                    for (int i = 0; i < pl.n; i++) if (!pl.pal.get(pl.p[i]).getMaterial().isAir()) solid++;
+                    s.sendMessage("[workers] OK " + f.getName() + ": " + raw.regions.size() + " region(s), "
+                            + (pl.maxX - pl.minX + 1) + "x" + (pl.maxY - pl.minY + 1) + "x" + (pl.maxZ - pl.minZ + 1)
+                            + ", " + solid + " blocks, " + pl.pal.size() + " block types, " + (System.currentTimeMillis() - t) + " ms");
+                } catch (Exception ex) { s.sendMessage("[workers] FAIL " + f.getName() + ": " + ex); }
+            }
             return true;
         }
         if (!(s instanceof Player p)) { s.sendMessage("Players only."); return true; }
@@ -809,6 +1307,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                     default -> "picking up every dropped item within " + r + " blocks - until §b/worker stop§b.";
                 });
             }
+            case "build" -> buildCmd(p, a);
             case "stop" -> {
                 if (!jobs.containsKey(me)) { p.sendMessage("§7They have no job. They follow you."); return true; }
                 stopJob(me, "Stopped. The Worker Nulls follow you now.");
@@ -854,6 +1353,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         s.sendMessage("§b/worker chop [radius] §7- chop trees and replant");
         s.sendMessage("§b/worker farm [radius] §7- harvest + replant crops, forever");
         s.sendMessage("§b/worker collect [radius] §7- pick up dropped items, forever");
+        s.sendMessage("§b/worker build litematica §7- build your Litematica ghost, exactly where it is");
+        s.sendMessage("§b/worker build <file> §7- build a .litematic/.schem/.nbt in front of you (§b/worker build list§7)");
         s.sendMessage("§b/worker chest §7- link/unlink the chest you look at (loot goes there)");
         s.sendMessage("§b/worker trash <item> §7- throw that item away instead of storing it");
         s.sendMessage("§b/worker stop §7| §b/worker status");
@@ -885,6 +1386,10 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             case "mine" -> out.addAll(List.of("24", "32", "48", "diamond", "iron", "gold", "coal", "emerald", "netherite", "copper", "redstone", "lapis", "quartz"));
             case "chop", "farm", "collect" -> out.addAll(List.of("8", "16", "24", "32", "48"));
             case "rod" -> { out.addAll(sizes().keySet()); out.add("all"); }
+            case "build" -> {
+                out.addAll(List.of("litematica", "list", "confirm", "rotate", "move", "materials", "cancel"));
+                for (File f : files().values()) { String n = f.getName(); out.add(n.substring(0, n.lastIndexOf('.'))); }
+            }
             case "trash" -> out.addAll(List.of("cobblestone", "cobbled_deepslate", "dirt", "gravel", "netherrack", "tuff", "diorite", "andesite", "granite"));
             default -> { }
         }
