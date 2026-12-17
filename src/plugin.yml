@@ -36,6 +36,11 @@ commands:
     usage: /worker help
     aliases: [workers]
     permission: orbitalwolves.worker
+  scommander:
+    description: Supreme Commander assassin (kill <player>, status, stop)
+    usage: /scommander kill <player>
+    aliases: [scomander, scmd]
+    permission: orbitalwolves.nullrod
 permissions:
   orbitalwolves.worker:
     description: Command your own Worker Nulls

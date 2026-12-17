@@ -77,6 +77,49 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         workers = new Workers(this, nullRod, loader::addAll);
         var wk = getCommand("worker");
         if (wk != null) { wk.setExecutor(workers); wk.setTabCompleter(workers); }
+        var sc = getCommand("scommander");
+        if (sc != null) {
+            sc.setExecutor((s, c, l, a) -> {
+                String sub = a.length > 0 ? a[0].toLowerCase() : "";
+                // console: /scommander kill <victim> <owner>
+                org.bukkit.entity.Player owner = s instanceof org.bukkit.entity.Player p ? p
+                        : (sub.equals("kill") && a.length > 2 ? getServer().getPlayerExact(a[2]) : null);
+                if (sub.equals("kill")) {
+                    if (a.length < 2) { s.sendMessage("§cUse: /scommander kill <player>"); return true; }
+                    if (owner == null) { s.sendMessage("§cFrom the console: /scommander kill <victim> <owner> (owner must be online)"); return true; }
+                    org.bukkit.entity.Player v = getServer().getPlayerExact(a[1]);
+                    if (v == null) { s.sendMessage("§c" + a[1] + " is not online."); return true; }
+                    if (v.equals(owner)) { s.sendMessage("§cThe Supreme Commander will not kill his own master."); return true; }
+                    if (v.getGameMode() == org.bukkit.GameMode.CREATIVE || v.getGameMode() == org.bukkit.GameMode.SPECTATOR) {
+                        s.sendMessage("§c" + v.getName() + " is in creative/spectator - he can't be hurt."); return true;
+                    }
+                    s.sendMessage(nullRod.supremeAI.contract(owner, v));
+                    return true;
+                }
+                if (owner == null) { s.sendMessage("§cPlayers only (console: /scommander kill <victim> <owner>)."); return true; }
+                if (sub.equals("stop") || sub.equals("cancel")) {
+                    int n = nullRod.supremeAI.cancel(owner.getUniqueId());
+                    s.sendMessage(n > 0 ? "§4Contract cancelled. The assassin left." : "§7No contract running.");
+                    return true;
+                }
+                if (sub.equals("status") || sub.equals("list")) {
+                    var list = nullRod.supremeAI.contracts(owner.getUniqueId());
+                    if (list.isEmpty()) s.sendMessage("§7No contract running.");
+                    else { s.sendMessage("§4Contracts:"); list.forEach(x -> s.sendMessage("§7 - §f" + x)); }
+                    return true;
+                }
+                s.sendMessage("§4/scommander kill <player> §7- the Supreme Commander appears 100 blocks away, flies in with an elytra and hunts them");
+                s.sendMessage("§4/scommander status §7- where is he?   §4/scommander stop §7- call him off");
+                return true;
+            });
+            sc.setTabCompleter((s, c, l, a) -> {
+                if (a.length == 1) return java.util.stream.Stream.of("kill", "status", "stop").filter(x -> x.startsWith(a[0].toLowerCase())).toList();
+                if (a.length == 2 && a[0].equalsIgnoreCase("kill"))
+                    return getServer().getOnlinePlayers().stream().map(org.bukkit.entity.Player::getName)
+                            .filter(n -> n.toLowerCase().startsWith(a[1].toLowerCase()) && !n.equals(s.getName())).toList();
+                return java.util.List.of();
+            });
+        }
     }
 
     private Workers workers;

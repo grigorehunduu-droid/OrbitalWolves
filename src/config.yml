@@ -20,6 +20,13 @@ pearl-trap:
 null-rod:
   # Supreme Null Commander (/nullrod supreme): one boss with an elytra-mace PvP AI. Never attacks on sight.
   supreme:
+    # /scommander kill <player>: appears this far away, flies in with an elytra and hunts them
+    assassin:
+      distance: 100
+      height: 30              # blocks above the target when he appears
+      flight-speed: 1.4       # blocks per tick while flying in
+      give-up-minutes: 10
+      leave-after-kill: true
     name: '__________'
     max-alive: 1              # per owner
     cooldown-seconds: 60
