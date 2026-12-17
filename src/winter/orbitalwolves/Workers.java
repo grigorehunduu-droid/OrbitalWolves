@@ -1936,7 +1936,9 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             var pl = list.get(0);
             var org = pl.getAsJsonArray("origin");
             File schem = new File(str(pl, "schematic"));
-            if (!schem.isFile() || !schem.getName().toLowerCase(Locale.ROOT).endsWith(".litematic")) { p.sendMessage("§cThe schematic file is missing: " + schem.getName()); return; }
+            String low = schem.getName().toLowerCase(Locale.ROOT);
+            if (!schem.isFile()) { p.sendMessage("§cThe schematic file is missing: " + schem.getName()); return; }
+            if (!low.endsWith(".litematic") && !low.endsWith(".schem") && !low.endsWith(".nbt")) { p.sendMessage("§cThat file type can't be built: " + schem.getName() + " §7(.litematic, .schem and .nbt work)"); return; }
             Map<String, Schematics.RegionOverride> ov = new HashMap<>();
             if (pl.has("placements") && pl.get("placements").isJsonArray()) for (var el : pl.getAsJsonArray("placements")) {
                 var o = el.getAsJsonObject();
@@ -1955,12 +1957,14 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 v.world = p.getWorld();
                 v.rot = rot(str(pl, "rotation"));
                 v.mir = mir(str(pl, "mirror"));
-                v.ov = ov;
+                // a .schem/.nbt has one part; Litematica gives it its own name, so match them up
+                Map<String, Schematics.RegionOverride> ov1 = raw.regions.size() == 1 && ov.size() == 1 ? Map.of(raw.regions.get(0).name, ov.values().iterator().next()) : ov;
+                v.ov = ov1;
                 v.litematica = true;
                 v.ox = org.get(0).getAsInt();
                 v.oy = org.get(1).getAsInt();
                 v.oz = org.get(2).getAsInt();
-                v.plan = Schematics.place(raw, v.name, v.rot, v.mir, ov);
+                v.plan = Schematics.place(raw, v.name, v.rot, v.mir, ov1);
                 if (v.plan.n == 0) { p.sendMessage("§cThat schematic has no blocks this server knows."); return; }
                 p.sendMessage("§bFound your Litematica ghost §f" + v.name + "§b (saved " + mins + " min ago). It should line up with your ghost.");
                 showPreview(p, v);
