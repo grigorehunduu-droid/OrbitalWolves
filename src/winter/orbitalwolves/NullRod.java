@@ -56,6 +56,12 @@ import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.inventory.meta.ArmorMeta;
+import org.bukkit.inventory.meta.trim.ArmorTrim;
+import org.bukkit.inventory.meta.trim.TrimMaterial;
+import org.bukkit.inventory.meta.trim.TrimPattern;
+import io.papermc.paper.registry.RegistryAccess;
+import io.papermc.paper.registry.RegistryKey;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
@@ -249,8 +255,27 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         if (maxHp != null) maxHp.setBaseValue(hp);
         p.body.setHealth(hp);
         var scale = p.body.getAttribute(Attribute.SCALE);
-        if (scale != null) scale.setBaseValue(c != null ? c.getDouble("size", 1.2) : 1.2);
+        if (scale != null) scale.setBaseValue(c != null ? c.getDouble("size", 1.0) : 1.0);
+        // Full armor trims (default: quartz flow) on all four pieces.
+        String tm = c != null ? c.getString("trim-material", "quartz") : "quartz";
+        String tp = c != null ? c.getString("trim-pattern", "flow") : "flow";
+        TrimMaterial mat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_MATERIAL).get(NamespacedKey.minecraft(tm));
+        TrimPattern pat = RegistryAccess.registryAccess().getRegistry(RegistryKey.TRIM_PATTERN).get(NamespacedKey.minecraft(tp));
+        if (mat != null && pat != null) {
+            EntityEquipment eq = p.body.getEquipment();
+            eq.setHelmet(trim(eq.getHelmet(), mat, pat));
+            eq.setChestplate(trim(eq.getChestplate(), mat, pat));
+            eq.setLeggings(trim(eq.getLeggings(), mat, pat));
+            eq.setBoots(trim(eq.getBoots(), mat, pat));
+        }
         return p;
+    }
+
+    private static ItemStack trim(ItemStack it, TrimMaterial mat, TrimPattern pat) {
+        if (it == null || !(it.getItemMeta() instanceof ArmorMeta am)) return it;
+        am.setTrim(new ArmorTrim(mat, pat));
+        it.setItemMeta(am);
+        return it;
     }
 
     /** Spawn one Null at a spot (respects the cap). Only jumps the closest player if attack-nearby-on-landing is on. */
