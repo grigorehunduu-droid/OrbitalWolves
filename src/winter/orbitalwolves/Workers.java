@@ -2242,7 +2242,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     // ================================================================ /worker
 
     private static final List<String> SUBS = List.of("pos1", "pos2", "dig", "trench", "mine", "chop", "farm", "collect",
-            "build", "stop", "chest", "trash", "status", "rod", "help");
+            "build", "stop", "dismiss", "chest", "trash", "status", "rod", "help");
 
     @Override
     public boolean onCommand(CommandSender s, Command cmd, String label, String[] a) {
@@ -2371,6 +2371,23 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 });
             }
             case "build" -> buildCmd(p, a);
+            case "dismiss" -> {
+                List<NullRod.Pair> mine = new ArrayList<>(rod.workersOf(me));
+                if (mine.isEmpty()) { p.sendMessage("§7You have no Worker Nulls."); return true; }
+                String arg = a.length > 1 ? a[1].toLowerCase(Locale.ROOT) : "half";
+                int n;
+                if (arg.equals("all")) n = mine.size();
+                else if (arg.equals("half")) n = mine.size() / 2;
+                else try { n = Math.max(0, Math.min(mine.size(), Integer.parseInt(arg))); }
+                catch (NumberFormatException ex) { p.sendMessage("§cUse: §b/worker dismiss <number|half|all>"); return true; }
+                // the ones with nothing in their hands go first, then the farthest from you
+                Location at = p.getLocation();
+                mine.sort(java.util.Comparator.<NullRod.Pair>comparingInt(x -> { WS s = ws.get(x); return s != null && (s.entry >= 0 || s.target != null) ? 1 : 0; })
+                        .thenComparingDouble(x -> x.body.getWorld().equals(at.getWorld()) ? -x.body.getLocation().distanceSquared(at) : -1e18));
+                for (int i = 0; i < n; i++) rod.removePair(mine.get(i)); // a block they were busy with goes back on the list
+                if (n >= mine.size()) stopJob(me, null);
+                p.sendMessage("§bSent away §f" + n + "§b Worker Null(s). §f" + (mine.size() - n) + "§b left" + (jobs.containsKey(me) ? " - they keep working." : "."));
+            }
             case "stop" -> {
                 if (!jobs.containsKey(me)) { p.sendMessage("§7They have no job. They follow you."); return true; }
                 stopJob(me, "Stopped. The Worker Nulls follow you now.");
@@ -2421,6 +2438,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         s.sendMessage("§b/worker build <file> §7- build a .litematic/.schem/.nbt in front of you (§b/worker build list§7)");
         s.sendMessage("§b/worker chest §7- link/unlink the chest you look at (loot goes there)");
         s.sendMessage("§b/worker trash <item> §7- throw that item away instead of storing it");
+        s.sendMessage("§b/worker dismiss <number|half|all> §7- send some Worker Nulls away");
         s.sendMessage("§b/worker stop §7| §b/worker status");
         if (s.hasPermission("orbitalwolves.nullrod")) s.sendMessage("§b/worker rod [small|medium|large|mega|all] [player] §7- give the rod");
     }
@@ -2449,6 +2467,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             case "dig", "trench" -> out.add("deep");
             case "mine" -> out.addAll(List.of("24", "32", "48", "diamond", "iron", "gold", "coal", "emerald", "netherite", "copper", "redstone", "lapis", "quartz"));
             case "chop", "farm", "collect" -> out.addAll(List.of("8", "16", "24", "32", "48"));
+            case "dismiss" -> out.addAll(List.of("half", "all", "10", "25", "50"));
             case "rod" -> { out.addAll(sizes().keySet()); out.add("all"); }
             case "build" -> {
                 out.addAll(List.of("litematica", "list", "confirm", "rotate", "move", "materials", "cancel", "free"));
