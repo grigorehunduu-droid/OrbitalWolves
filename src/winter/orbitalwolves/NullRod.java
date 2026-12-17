@@ -1272,16 +1272,22 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
 
     // ---------------------------------------------------------------- Totem of NULL
 
-    /** The Totem of NULL: whoever holds it in a hand commands the Null army bound to it (it never saves you from death). */
+    /**
+     * The Totem of NULL: whoever holds it in a hand commands the Null army bound to it. It saves you like a real totem,
+     * but when it pops, that whole army turns to dust. Cursed: it can't be dropped or stored, and it vanishes when you die.
+     */
     ItemStack totem(UUID army) {
         ItemStack it = new ItemStack(Material.TOTEM_OF_UNDYING);
-        try { it.unsetData(io.papermc.paper.datacomponent.DataComponentTypes.DEATH_PROTECTION); } catch (Throwable ignored) { }
         ItemMeta m = it.getItemMeta();
+        m.addEnchant(org.bukkit.enchantments.Enchantment.BINDING_CURSE, 1, true);
+        m.addEnchant(org.bukkit.enchantments.Enchantment.VANISHING_CURSE, 1, true);
         m.displayName(Component.text("Totem of NULL", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
         m.lore(List.of(
                 Component.text("Whoever holds this commands the NULL.", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
                 Component.text("Right-click: follow / guard / stay", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false),
-                Component.text("Left-click a target: attack it", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false)));
+                Component.text("Left-click a target: attack it", NamedTextColor.DARK_GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("Saves you from death - but when it pops,", NamedTextColor.DARK_RED).decoration(TextDecoration.ITALIC, false),
+                Component.text("its whole NULL army dies with it.", NamedTextColor.DARK_RED).decoration(TextDecoration.ITALIC, false)));
         m.setEnchantmentGlintOverride(true);
         m.getPersistentDataContainer().set(totemKey, PersistentDataType.STRING, army.toString());
         it.setItemMeta(m);
@@ -1333,6 +1339,97 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         squad.cycleOrder(e.getPlayer());
     }
 
+    /** The totem popped: it saved its holder, and its whole army turns to purple dust (no loot). */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onTotemPop(org.bukkit.event.entity.EntityResurrectEvent e) {
+        if (!(e.getEntity() instanceof Player pl) || e.getHand() == null) return;
+        ItemStack it = pl.getInventory().getItem(e.getHand());
+        if (!isTotem(it)) return;
+        UUID army;
+        try { army = UUID.fromString(it.getItemMeta().getPersistentDataContainer().get(totemKey, PersistentDataType.STRING)); } catch (Exception ex) { army = pl.getUniqueId(); }
+        int n = 0;
+        for (Pair p : new ArrayList<>(byBrain.values())) {
+            if (!p.owner.equals(army) || !followsTotem(p)) continue;
+            Location l = p.body.getLocation().add(0, 1, 0);
+            l.getWorld().spawnParticle(Particle.DUST, l, 40, 0.35, 0.8, 0.35, new Particle.DustOptions(org.bukkit.Color.fromRGB(0x8E44AD), 1.6f));
+            l.getWorld().spawnParticle(Particle.WITCH, l, 20, 0.3, 0.7, 0.3, 0.02);
+            l.getWorld().playSound(l, Sound.ENTITY_ILLUSIONER_MIRROR_MOVE, 0.7f, 0.6f);
+            remove(p); // removed, not killed: nothing drops
+            n++;
+        }
+        pl.showTitle(net.kyori.adventure.title.Title.title(Component.text("Totem of NULL", NamedTextColor.DARK_PURPLE),
+                Component.text(n == 0 ? "saved you" : n + " Nulls gave their lives for you", NamedTextColor.GRAY)));
+        pl.playSound(pl.getLocation(), Sound.ENTITY_WITHER_DEATH, 0.5f, 1.4f);
+        Player o = Bukkit.getPlayer(army);
+        if (o != null && !o.equals(pl)) o.sendMessage(Component.text("Your Totem of NULL popped in " + pl.getName() + "'s hand - your " + n + " Nulls turned to dust.", NamedTextColor.RED));
+    }
+
+    // Curse of Binding for a totem: it can be moved around your own inventory, but never dropped or put anywhere else.
+
+    @EventHandler(ignoreCancelled = true)
+    public void onTotemThrow(org.bukkit.event.player.PlayerDropItemEvent e) {
+        if (isTotem(e.getItemDrop().getItemStack())) { e.setCancelled(true); totemNo(e.getPlayer()); }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onTotemStore(org.bukkit.event.inventory.InventoryClickEvent e) {
+        if (!(e.getWhoClicked() instanceof Player pl)) return;
+        ItemStack cur = e.getCurrentItem(), cursor = e.getCursor();
+        ItemStack swap = e.getHotbarButton() >= 0 ? pl.getInventory().getItem(e.getHotbarButton()) : null;
+        if (e.getClick() == org.bukkit.event.inventory.ClickType.SWAP_OFFHAND) swap = pl.getInventory().getItemInOffHand();
+        boolean any = isTotem(cur) || isTotem(cursor) || isTotem(swap);
+        if (!any) return;
+        var top = e.getView().getTopInventory().getType();
+        boolean ownOnly = top == org.bukkit.event.inventory.InventoryType.CRAFTING || top == org.bukkit.event.inventory.InventoryType.CREATIVE;
+        boolean intoTop = e.getClickedInventory() != null && e.getClickedInventory() != pl.getInventory();
+        boolean bad = false;
+        if (e.getAction() == org.bukkit.event.inventory.InventoryAction.DROP_ALL_CURSOR || e.getAction() == org.bukkit.event.inventory.InventoryAction.DROP_ONE_CURSOR
+                || e.getAction() == org.bukkit.event.inventory.InventoryAction.DROP_ALL_SLOT || e.getAction() == org.bukkit.event.inventory.InventoryAction.DROP_ONE_SLOT) bad = isTotem(cursor) || isTotem(cur);
+        else if (!ownOnly && intoTop && (isTotem(cursor) || isTotem(swap))) bad = true;                     // placed into a chest
+        else if (!ownOnly && e.isShiftClick() && !intoTop && isTotem(cur)) bad = true;                          // shift-clicked into a chest
+        else if (!ownOnly && e.getAction() == org.bukkit.event.inventory.InventoryAction.COLLECT_TO_CURSOR) bad = false;
+        if (!bad) {                                                                                             // into a bundle
+            boolean bundleCur = cur != null && org.bukkit.Tag.ITEMS_BUNDLES.isTagged(cur.getType()), bundleCursor = cursor != null && org.bukkit.Tag.ITEMS_BUNDLES.isTagged(cursor.getType());
+            if ((isTotem(cursor) && bundleCur) || (isTotem(cur) && bundleCursor)) bad = true;
+        }
+        if (bad) { e.setCancelled(true); totemNo(pl); }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onTotemDrag(org.bukkit.event.inventory.InventoryDragEvent e) {
+        if (!isTotem(e.getOldCursor())) return;
+        int topSize = e.getView().getTopInventory().getSize();
+        var top = e.getView().getTopInventory().getType();
+        if (top == org.bukkit.event.inventory.InventoryType.CRAFTING || top == org.bukkit.event.inventory.InventoryType.CREATIVE) return;
+        for (int raw : e.getRawSlots()) if (raw < topSize) { e.setCancelled(true); if (e.getWhoClicked() instanceof Player pl) totemNo(pl); return; }
+    }
+
+    @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
+    public void onTotemPlace(PlayerInteractEvent e) {
+        if (e.getAction() != Action.RIGHT_CLICK_BLOCK || e.getClickedBlock() == null) return;
+        Player pl = e.getPlayer();
+        if (!isTotem(pl.getInventory().getItemInMainHand()) && !isTotem(pl.getInventory().getItemInOffHand())) return;
+        String t = e.getClickedBlock().getType().name();
+        if (t.equals("DECORATED_POT") || t.endsWith("SHELF") || t.equals("CHISELED_BOOKSHELF")) { e.setCancelled(true); totemNo(pl); }
+    }
+
+    @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
+    public void onTotemGive(org.bukkit.event.player.PlayerInteractEntityEvent e) {
+        Player pl = e.getPlayer();
+        if (!isTotem(pl.getInventory().getItem(e.getHand()))) return;
+        if (e.getRightClicked() instanceof org.bukkit.entity.ItemFrame || e.getRightClicked() instanceof org.bukkit.entity.Allay
+                || e.getRightClicked() instanceof org.bukkit.entity.ArmorStand) { e.setCancelled(true); totemNo(pl); }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onTotemStand(org.bukkit.event.player.PlayerArmorStandManipulateEvent e) {
+        if (isTotem(e.getPlayerItem())) { e.setCancelled(true); totemNo(e.getPlayer()); }
+    }
+
+    private void totemNo(Player pl) {
+        pl.sendActionBar(Component.text("The Totem of NULL is cursed - it won't leave you.", NamedTextColor.DARK_PURPLE));
+    }
+
     @EventHandler
     public void onTotemDrop(org.bukkit.event.entity.ItemSpawnEvent e) {
         if (!isTotem(e.getEntity().getItemStack())) return;
@@ -1357,7 +1454,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             Player target = a.length > 1 ? Bukkit.getPlayerExact(a[1]) : (s instanceof Player p ? p : null);
             if (target == null) { s.sendMessage("§cPlayer not found."); return true; }
             target.getInventory().addItem(totem(target.getUniqueId()));
-            s.sendMessage("§5Gave a Totem of NULL to " + target.getName() + ". Whoever holds it in their hand commands their Nulls.");
+            s.sendMessage("§5Gave a Totem of NULL to " + target.getName() + ". Whoever holds it commands their Nulls. It saves you from death, but then their army turns to dust.");
             return true;
         }
         if (a.length > 0 && a[0].equalsIgnoreCase("supreme")) {
