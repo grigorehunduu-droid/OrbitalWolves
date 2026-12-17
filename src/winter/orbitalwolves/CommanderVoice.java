@@ -186,7 +186,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
 
     private List<NullRod.Pair> commanders() {
         List<NullRod.Pair> out = new ArrayList<>();
-        for (NullRod.Pair p : rod.pairs()) if (p.commander && p.body.isValid() && !p.body.isDead()) out.add(p);
+        for (NullRod.Pair p : rod.pairs()) if (p.supreme && p.body.isValid() && !p.body.isDead()) out.add(p); // only the Supreme Commander talks
         return out;
     }
 
@@ -234,8 +234,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
             for (NullRod.Pair c : cmds) {
                 UUID id = c.body.getUniqueId();
                 alive.add(id);
-                LivingEntity t = c.brain.getTarget();
-                if (t != null && (!t.isValid() || t.isDead())) t = null;
+                LivingEntity t = target(c);
                 if (!lastTarget.containsKey(id)) { lastTarget.put(id, t); event(c, "summon"); continue; }
                 LivingEntity old = lastTarget.get(id);
                 if (t != null && old == null) event(c, "fight");
@@ -253,6 +252,13 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         }
     }
 
+    /** Who the Supreme Commander is fighting (his own AI first, then the brain). */
+    private LivingEntity target(NullRod.Pair c) {
+        LivingEntity t = rod.supremeAI.generalTarget(c.owner);
+        if (t == null) t = c.brain.getTarget();
+        return t == null || !t.isValid() || t.isDead() ? null : t;
+    }
+
     /** A player near a Commander said something. */
     private void heard(UUID id, short[] pcm48) {
         if (pcm48.length < 48000 * cfg().getDouble("min-speech-seconds", 0.5)) return;
@@ -268,7 +274,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         if (!on() || !cfg().getBoolean("chat", true)) return;
         String msg = PlainTextComponentSerializer.plainText().serialize(e.message());
         UUID id = e.getPlayer().getUniqueId();
-        boolean named = Pattern.compile("\\b(commander|comandant\\w*|comandante|captain|capitan\\w*|null)\\b", Pattern.CASE_INSENSITIVE).matcher(msg).find();
+        boolean named = Pattern.compile("\\b(commander|comandant\\w*|comandante|supreme|suprem\\w*|null)\\b", Pattern.CASE_INSENSITIVE).matcher(msg).find();
         boolean talking = System.currentTimeMillis() - talkedTo.getOrDefault(id, 0L) < 30_000;
         if (!named && !talking) return;
         Bukkit.getScheduler().runTask(plugin, () -> {
@@ -294,12 +300,13 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         if (owner == null) owner = "your master";
         int army = 0;
         for (NullRod.Pair p : rod.pairs()) if (p.owner.equals(c.owner) && !p.worker && p.body.isValid()) army++;
-        LivingEntity t = c.brain.getTarget();
-        String fight = t == null || t.isDead() ? "nobody" : t instanceof Player tp ? tp.getName() : t.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
+        LivingEntity t = target(c);
+        String fight = t == null ? "nobody" : t instanceof Player tp ? tp.getName() : t.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
         World w = c.body.getWorld();
         String where = switch (w.getEnvironment()) { case NETHER -> "Nether"; case THE_END -> "End"; default -> "Overworld"; };
         long time = w.getTime();
-        String role = c.realm != null ? "the Captain of the NULL guards of a realm" : "the Commander of " + owner + "'s NULL army";
+        String role = "the Supreme Commander, the boss of " + owner + "'s NULL army: a faceless NULL in max netherite with a mace and an elytra, "
+                + "who hunts down anyone " + owner + " names and brings back their loot";
         String tpl = cfg().getString("persona", "You are {role} on the Minecraft server Winter Wonderland. NULLs are faceless soldiers with black skin, "
                 + "scrambled names and netherite armor. You are cold, calm, loyal to {owner} and a little eerie; you talk like a battle-hardened commander. "
                 + "Your replies are spoken out loud: 1 or 2 short sentences, at most 25 words, no emojis, no *actions*. "
@@ -351,12 +358,19 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
     private void obey(Player o, String order, String target) {
         if (order == null) return;
         switch (order.toLowerCase(Locale.ROOT)) {
-            case "follow", "stay", "guard", "calm" -> rod.squad.order(o, new String[]{order.toLowerCase(Locale.ROOT)});
-            case "attack" -> {
+            case "follow", "stay", "guard" -> rod.squad.order(o, new String[]{order.toLowerCase(Locale.ROOT)});
+            case "calm" -> { // call off the hunt and calm the army
+                int n = rod.supremeAI.cancel(o.getUniqueId(), 0);
+                if (n > 0) o.sendMessage("§4Contract cancelled.");
+                rod.squad.order(o, new String[]{"calm"});
+            }
+            case "attack" -> { // a contract, like /scommander kill <player>
                 if (target == null || target.isBlank()) return;
                 Player v = Bukkit.getPlayerExact(target);
                 if (v == null) for (Player x : Bukkit.getOnlinePlayers()) if (x.getName().toLowerCase(Locale.ROOT).startsWith(target.toLowerCase(Locale.ROOT).replace(" ", ""))) { v = x; break; }
-                if (v != null && !v.equals(o)) rod.squad.order(o, new String[]{"attack", v.getName()});
+                if (v == null) { o.sendMessage("§c" + target + " is not online."); return; }
+                if (v.equals(o) || v.getGameMode() == org.bukkit.GameMode.CREATIVE || v.getGameMode() == org.bukkit.GameMode.SPECTATOR) return;
+                o.sendMessage(rod.supremeAI.contract(o, v));
             }
             default -> { }
         }
@@ -393,7 +407,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
     /** Show the line in chat to people near, and play the voice from the Commander. */
     private void say(NullRod.Pair c, String text, short[] pcm) {
         if (!c.body.isValid()) return;
-        String name = cfg().getString(c.realm != null ? "captain-name" : "name", c.realm != null ? "NULL Captain" : "NULL Commander");
+        String name = cfg().getString("name", "Supreme Commander");
         double r = cfg().getDouble("subtitle-radius", 32);
         Location at = c.body.getLocation();
         for (Player pl : at.getWorld().getPlayers())
@@ -491,8 +505,8 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         else prompt.append(speaker).append(" wrote in chat: \"").append(text).append("\"\n");
         prompt.append("Fill in: heard = what ").append(speaker).append(" said, written out. reply = your spoken answer. "
                 + "If it is silence, noise, music, or people talking to each other and not to you, reply must be an empty string. "
-                + "order = an order for your army if they gave one (follow / stay / guard / calm = stop fighting / attack, "
-                + "with target = the player to attack), otherwise none.");
+                + "order = an order if they gave one: attack = hunt a player down and kill them (target = that player's name), "
+                + "calm = stop / call off the hunt, follow / stay / guard = orders for the NULL army; otherwise none.");
         JsonObject body = new JsonObject();
         JsonObject si = new JsonObject();
         si.add("parts", arr(part("text", sys)));
@@ -667,17 +681,17 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
             case "test" -> {
                 NullRod.Pair c = s instanceof Player pl ? nearest(pl, 64) : null;
                 if (c == null) { List<NullRod.Pair> all = commanders(); c = all.isEmpty() ? null : all.get(0); }
-                if (c == null) { s.sendMessage("§cNo Commander alive. Summon a Null army with a Commander first."); return true; }
+                if (c == null) { s.sendMessage("§cThe Supreme Commander is not here. Summon him first (/nullrod supreme)."); return true; }
                 eventCd.remove(c.body.getUniqueId() + ":test");
                 event(c, "test");
-                s.sendMessage("§5The Commander is testing its voice" + (key() == null ? " §c(no Gemini key yet: chat only)" : "") + "§5.");
+                s.sendMessage("§5The Supreme Commander is testing his voice" + (key() == null ? " §c(no Gemini key yet: chat only)" : "") + "§5.");
             }
             case "models" -> {
                 textModel = null; ttsModel = null; noThinking = true;
                 s.sendMessage("§5It will look for the best Gemini models again on the next line.");
             }
             default -> {
-                s.sendMessage("§5Talking Commander: " + (on() ? "§aon" : "§coff (commander-voice.enabled)"));
+                s.sendMessage("§5Talking Supreme Commander: " + (on() ? "§aon" : "§coff (commander-voice.enabled)"));
                 s.sendMessage("§7Gemini key: " + (key() != null ? "§afound" : "§cmissing §7- paste it in plugins/OrbitalWolves/gemini-key.txt"));
                 s.sendMessage("§7Voice chat: " + (api != null ? "§aconnected" : "§cnot connected (chat only)") + " §7· listening to §f" + listening.size() + "§7 player(s)");
                 s.sendMessage("§7Models: §f" + (textModel == null ? "auto" : textModel) + "§7 / §f" + (ttsModel == null ? "auto" : ttsModel));

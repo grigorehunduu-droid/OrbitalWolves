@@ -383,9 +383,10 @@ commander-ai:
   leap-power: 1.1        # wind charge leap height (1.1 = about 6 blocks)
   max-smash-bonus: 16    # most extra mace damage from falling
 
-# The talking Commander: Simple Voice Chat + Google Gemini. Talk to a Commander in proximity voice chat
-# (or type "commander ..." in chat near it) and it answers out loud. Its owner can give orders by voice:
-# "follow me", "stay here", "guard", "stop fighting", "attack <player>".
+# The talking Supreme Commander: Simple Voice Chat + Google Gemini. Only the Supreme Commander talks.
+# Talk to him in proximity voice chat (or type "commander ..." in chat near him) and he answers out loud.
+# His owner can give orders by voice: "kill <player>" (a contract, like /scommander kill), "stop",
+# and "follow me" / "stay here" / "guard" for the NULL army.
 # The Gemini API key goes in plugins/OrbitalWolves/gemini-key.txt (not here). Check with /commandervoice.
 # Privacy: what players say near a Commander is sent to Google Gemini to be understood.
 commander-voice:
@@ -408,15 +409,14 @@ commander-voice:
   voice: Algenib              # Gemini voice (Algenib = gravelly, Charon, Fenrir, Orus, Kore, Puck...)
   voice-style: "Say in a cold, deep, calm commanding voice:"
   temperature: 0.9
-  name: NULL Commander
-  captain-name: NULL Captain
+  name: Supreme Commander
   # persona: "You are {role} ... (write your own; {role} and {owner} are filled in)"
   lines:
-    summon: ["The NULL answers.", "Legion, form up.", "We are NULL. We obey."]
+    summon: ["The Supreme Commander has arrived.", "Name the target, master.", "We are NULL. We obey."]
     fight: ["Engage.", "Target acquired. Bring them down.", "NULL, attack!", "Leave nothing standing."]
-    kill: ["Target eliminated.", "Another one falls.", "Clean. Regroup."]
+    kill: ["Target eliminated.", "Another one falls.", "Contract complete."]
     totem: ["You cannot kill what was never alive.", "Not today.", "Is that all you have?"]
-    test: ["Commander online. Voice systems ready."]
+    test: ["Supreme Commander online. Voice systems ready."]
 
 # Realm Guards: NULL soldiers that patrol a kingdom/empire/region/city from the Realms map (/realmguard <realm> <count>).
 # They kill people of realms at war with theirs (/realm war <a> <b>), hostile mobs, and anyone who hits them.

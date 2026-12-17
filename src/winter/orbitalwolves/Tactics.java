@@ -131,7 +131,7 @@ final class Tactics implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onCommanderHurt(EntityDamageEvent e) {
         NullRod.Pair p = rod.pairOfBody(e.getEntity().getUniqueId());
-        if (p == null || !p.commander || !cmd().getBoolean("enabled", true)) return;
+        if (p == null || !p.commander || p.supreme || !cmd().getBoolean("enabled", true)) return; // the Supreme has his own totems
         C c = c(p);
         if (e.getCause() == EntityDamageEvent.DamageCause.FALL && Bukkit.getCurrentTick() < c.noFallUntil) { e.setCancelled(true); return; }
         if (c.totems <= 0 || e.getFinalDamage() < p.body.getHealth()) return;
@@ -158,7 +158,7 @@ final class Tactics implements Listener {
         Location to = e.getTo();
         int now = Bukkit.getCurrentTick();
         for (NullRod.Pair p : rod.pairs()) {
-            if (!p.commander || p.brain.getTarget() != pl || !p.body.getWorld().equals(to.getWorld())) continue;
+            if (!p.commander || p.supreme || p.brain.getTarget() != pl || !p.body.getWorld().equals(to.getWorld())) continue;
             double d = p.body.getLocation().distance(to);
             C c = c(p);
             if (d < 6 || d > 45 || now < c.pearlReady) continue;
