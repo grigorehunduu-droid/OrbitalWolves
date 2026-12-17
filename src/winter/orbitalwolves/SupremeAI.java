@@ -235,9 +235,7 @@ final class SupremeAI implements Listener {
         double max = maxHp(p);
         if (p.body.getHealth() < max * c().getDouble("gapple-below", 0.4) && s.gappleCd <= 0) {
             s.gappleCd = c().getInt("gapple-cooldown-seconds", 25) * 20;
-            eat(p);
-            p.brain.setVelocity(dir.clone().multiply(-0.7).setY(0.3));
-            return;
+            if (eat(p)) { bvel(p, dir.clone().multiply(-0.7).setY(0.3)); return; }
         }
 
         // Elytra mace dive when the target is far, flying, high up, or just to mix it up.
@@ -258,8 +256,8 @@ final class SupremeAI implements Listener {
         if (d < 6) {
             if (--s.strafeT <= 0) { s.strafeDir = -s.strafeDir; s.strafeT = 12 + R().nextInt(28); }
             Vector side = new Vector(-dir.getZ(), 0, dir.getX()).multiply(0.11 * s.strafeDir);
-            Vector v = p.brain.getVelocity();
-            p.brain.setVelocity(new Vector(v.getX() + side.getX(), v.getY(), v.getZ() + side.getZ()));
+            Vector v = cvel(p);
+            bvel(p, new Vector(v.getX() + side.getX(), v.getY(), v.getZ() + side.getZ()));
         }
 
         // Crit-hop: jump, then hit on the way down for 1.5x damage.
@@ -267,7 +265,7 @@ final class SupremeAI implements Listener {
             if (!s.critPending && s.hitCd <= 0) {
                 s.critPending = true;
                 s.critT = 6;
-                if (p.brain.isOnGround()) p.brain.setVelocity(p.brain.getVelocity().setY(0.42));
+                if (grounded(p)) bvel(p, cvel(p).setY(0.42));
             }
         }
         if (s.critPending && --s.critT <= 0) {
@@ -280,7 +278,7 @@ final class SupremeAI implements Listener {
     }
 
     private void hit(NullRod.Pair p, LivingEntity t, boolean crit) {
-        double dmg = c().getDouble("melee-damage", 16.0) * (crit ? 1.5 : 1.0);
+        double dmg = c().getDouble("melee-damage", 16.0) * (crit ? 1.5 : 1.0) * Survival.handFactor(p); // broken weapon = fists
         p.body.swingMainHand();
         t.damage(dmg, DamageSource.builder(DamageType.MOB_ATTACK).withCausingEntity(p.body).withDirectEntity(p.body).build());
         t.setFireTicks(Math.max(t.getFireTicks(), 160));
@@ -293,19 +291,33 @@ final class SupremeAI implements Listener {
         }
     }
 
-    private void eat(NullRod.Pair p) {
+    private boolean physics() { return plugin.getConfig().getBoolean("survival.physics", true); }
+    /** Walk a step toward a spot (real physics: velocity, blocks stop it). */
+    private void mv(NullRod.Pair p, Location next) { if (physics()) rod.legs.moveTo(p, next); else p.body.teleport(next); }
+    /** Fly toward a spot (elytra / dash): velocity, walls stop it. */
+    private void flyMv(NullRod.Pair p, Location next) { if (physics()) rod.legs.flyTo(p, next); else p.body.teleport(next); }
+    private void bvel(NullRod.Pair p, Vector v) { if (!physics()) p.brain.setVelocity(v); else if (!Legs.hurt(p)) rod.legs.vel(p, v); }
+    private Vector cvel(NullRod.Pair p) { return physics() ? p.body.getVelocity() : p.brain.getVelocity(); }
+    private boolean grounded(NullRod.Pair p) { return physics() ? p.body.isOnGround() : p.brain.isOnGround(); }
+
+    private boolean eat(NullRod.Pair p) {
+        if (rod.survival != null && !rod.survival.gapple(p)) return false; // none left
         World w = p.body.getWorld();
-        for (int i = 0; i < 4; i++)
+        p.body.getEquipment().setItemInOffHand(new ItemStack(Material.GOLDEN_APPLE));
+        for (int i = 0; i < 8; i++)
             Bukkit.getScheduler().runTaskLater(plugin, () -> { if (p.body.isValid()) w.playSound(p.body.getLocation(), Sound.ENTITY_GENERIC_EAT, 1f, 1f); }, i * 4L);
+        Bukkit.getScheduler().runTaskLater(plugin, () -> { if (p.body.isValid() && p.body.getEquipment().getItemInOffHand().getType() == Material.GOLDEN_APPLE) p.body.getEquipment().setItemInOffHand(null); }, 32L);
         Bukkit.getScheduler().runTaskLater(plugin, () -> {
             if (!p.body.isValid()) return;
             p.body.addPotionEffect(new PotionEffect(PotionEffectType.REGENERATION, 100, 1));
             p.body.addPotionEffect(new PotionEffect(PotionEffectType.ABSORPTION, 2400, 1));
             w.playSound(p.body.getLocation(), Sound.ENTITY_PLAYER_BURP, 1f, 1f);
-        }, 16L);
+        }, 32L);
+        return true;
     }
 
     private void throwPearl(NullRod.Pair p, LivingEntity t) {
+        if (rod.survival != null && !rod.survival.take(p, "pearl")) return; // out of pearls
         Location eye = p.body.getLocation().add(0, 1.6, 0);
         Vector to = t.getLocation().add(0, 1, 0).toVector().subtract(eye.toVector());
         double dist = to.length();
@@ -336,6 +348,7 @@ final class SupremeAI implements Listener {
         p.body.teleport(l);
         l.getWorld().spawnParticle(Particle.PORTAL, l.clone().add(0, 1, 0), 60, 0.3, 0.8, 0.3, 0.6);
         l.getWorld().playSound(l, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 0.6f);
+        if (physics()) { p.body.setFallDistance(0); p.body.damage(5, DamageSource.builder(DamageType.FALL).build()); }
     }
 
     /** Side-step arrows/tridents shot by his target. */
@@ -344,29 +357,42 @@ final class SupremeAI implements Listener {
         if (!(e.getEntity() instanceof AbstractArrow) || !(e.getEntity().getShooter() instanceof LivingEntity shooter)) return;
         for (Map.Entry<NullRod.Pair, St> en : all.entrySet()) {
             NullRod.Pair p = en.getKey();
-            if (en.getValue().mode != Mode.FIGHT || p.brain.getTarget() != shooter || !p.brain.isOnGround()) continue;
+            if (en.getValue().mode != Mode.FIGHT || p.brain.getTarget() != shooter || !grounded(p)) continue;
             Vector to = p.body.getLocation().toVector().subtract(shooter.getLocation().toVector()).setY(0);
             if (to.lengthSquared() < 0.01) continue;
             to.normalize();
             int side = R().nextBoolean() ? 1 : -1;
-            p.brain.setVelocity(new Vector(-to.getZ() * side, 0, to.getX() * side).multiply(0.75).setY(0.3));
+            bvel(p, new Vector(-to.getZ() * side, 0, to.getX() * side).multiply(0.75).setY(0.3));
         }
     }
 
     // ---------------------------------------------------------------- elytra mace
 
+    private static final ItemStack ELYTRA = elytra();
+    private static ItemStack elytra() {
+        ItemStack ely = new ItemStack(Material.ELYTRA);
+        ely.addUnsafeEnchantment(Enchantment.UNBREAKING, 3);
+        return ely;
+    }
+
+    /** Put on the elytra (with its wear); false = it is broken (no flying until they restock). */
+    private boolean wearElytra(NullRod.Pair p, St s) {
+        if (s.chest != null) return true;
+        ItemStack ely = rod.survival != null ? rod.survival.prepare(p, ELYTRA) : ELYTRA.clone();
+        if (ely == null) return false;
+        EntityEquipment eq = p.body.getEquipment();
+        s.chest = eq.getChestplate();
+        eq.setChestplate(ely);
+        return true;
+    }
+
     private void startAscend(NullRod.Pair p, St s, boolean bounce) {
+        if (!bounce && rod.survival != null && !rod.survival.has(p, "rocket")) { s.diveCd = 100; return; } // no rockets: fight on foot
+        if (!wearElytra(p, s)) { s.diveCd = 200; return; }
+        if (!bounce && rod.survival != null) rod.survival.take(p, "rocket");
         s.mode = Mode.ASCEND;
         s.t = 0;
         p.manual = true;
-        EntityEquipment eq = p.body.getEquipment();
-        if (s.chest == null) {
-            s.chest = eq.getChestplate();
-            ItemStack ely = new ItemStack(Material.ELYTRA);
-            ely.addUnsafeEnchantment(Enchantment.UNBREAKING, 3);
-            ely.addUnsafeEnchantment(Enchantment.MENDING, 1);
-            eq.setChestplate(ely);
-        }
         World w = p.body.getWorld();
         w.playSound(p.body.getLocation(), bounce ? Sound.ENTITY_WIND_CHARGE_WIND_BURST : Sound.ENTITY_FIREWORK_ROCKET_LAUNCH, 1.5f, 1f);
     }
@@ -386,7 +412,7 @@ final class SupremeAI implements Listener {
         Location next = me.clone().add(move.getX(), up, move.getZ());
         if (!free(next)) { startDive(p, s); return; }
         face(next, t.getLocation().toVector().subtract(next.toVector()));
-        p.body.teleport(next);
+        flyMv(p, next);
         next.getWorld().spawnParticle(Particle.FIREWORK, next.clone().add(0, 0.5, 0), 3, 0.1, 0.1, 0.1, 0.02);
         if (s.t >= 25 || me.getY() >= goalY - 0.5) startDive(p, s);
     }
@@ -415,7 +441,7 @@ final class SupremeAI implements Listener {
         face(next, dir);
         if (me.distance(t.getLocation().add(0, 0.9, 0)) < 2.2) { smash(p, s, t); return; }
         if (!free(next)) { smash(p, s, t); return; }
-        p.body.teleport(next);
+        flyMv(p, next);
         next.getWorld().spawnParticle(Particle.CLOUD, next.clone().add(0, 0.8, 0), 2, 0.1, 0.1, 0.1, 0.01);
         if (s.t > 60) endFlight(p, s);
     }
@@ -423,6 +449,7 @@ final class SupremeAI implements Listener {
     /** Mace smash: more fall = more damage (vanilla curve + Density V), plus a shockwave. */
     private void smash(NullRod.Pair p, St s, LivingEntity t) {
         Location at = p.body.getLocation();
+        p.body.setFallDistance(0);
         double h = Math.max(0, s.apexY - at.getY());
         double bonus = h <= 3 ? 4 * h : (h <= 8 ? 12 + 2 * (h - 3) : 22 + (h - 8));
         bonus += 0.5 * c().getInt("density-level", 5) * h;
@@ -468,7 +495,11 @@ final class SupremeAI implements Listener {
 
     private void endFlight(NullRod.Pair p, St s) {
         glide(p, false);
-        if (s.chest != null && p.body.isValid()) p.body.getEquipment().setChestplate(s.chest);
+        if (s.chest != null && p.body.isValid()) {
+            ItemStack ely = p.body.getEquipment().getChestplate();
+            if (ely != null && ely.getType() == Material.ELYTRA && rod.survival != null) rod.survival.remember(p, ely);
+            p.body.getEquipment().setChestplate(s.chest);
+        }
         s.chest = null;
         if (s.mode != Mode.FIGHT) s.diveCd = c().getInt("dive-cooldown-seconds", 6) * 20;
         s.mode = Mode.FIGHT;
@@ -497,9 +528,7 @@ final class SupremeAI implements Listener {
         // Low health: back off and eat a golden apple.
         if (p.body.getHealth() < maxHp(p) * c().getDouble("gapple-below", 0.35) && s.gappleCd <= 0) {
             s.gappleCd = c().getInt("gapple-cooldown-seconds", 30) * 20;
-            eat(p);
-            p.brain.setVelocity(dir.clone().multiply(-0.8).setY(0.35));
-            return;
+            if (eat(p)) { bvel(p, dir.clone().multiply(-0.8).setY(0.35)); return; }
         }
 
         // Mace dive from the sky (max 3 in the air at once, so the rest keep the target busy).
@@ -549,16 +578,16 @@ final class SupremeAI implements Listener {
                 double l = away.length();
                 if (l > 0.01 && l < 1.4) push.add(away.multiply((1.4 - l) / l));
             }
-            Vector v = p.brain.getVelocity();
+            Vector v = cvel(p);
             if (want.lengthSquared() > 0.04) want.normalize().multiply(0.09);
-            p.brain.setVelocity(new Vector(v.getX() + want.getX() + push.getX() * 0.08, v.getY(), v.getZ() + want.getZ() + push.getZ() * 0.08));
+            bvel(p, new Vector(v.getX() + want.getX() + push.getX() * 0.08, v.getY(), v.getZ() + want.getZ() + push.getZ() * 0.08));
         }
 
         // Crit hop with the mace, timed so the hit lands when the target can take damage.
         if (d < 3.4 && Math.abs(dy) < 2.5 && !s.critPending && s.hitCd <= 0 && hittable(t)) {
             s.critPending = true;
             s.critT = 6;
-            if (p.brain.isOnGround()) p.brain.setVelocity(p.brain.getVelocity().setY(0.42));
+            if (grounded(p)) bvel(p, cvel(p).setY(0.42));
         }
         if (s.critPending && --s.critT <= 0) {
             if (!hittable(t) && ++s.waitHit < 6) { s.critT = 1; return; } // wait for their i-frames to run out
@@ -583,13 +612,14 @@ final class SupremeAI implements Listener {
         return n;
     }
 
-    private static void hold(NullRod.Pair p, ItemStack it) {
+    private void hold(NullRod.Pair p, ItemStack it) {
         if (it == null) return;
+        if (rod.survival != null && rod.survival.cfg().getBoolean("gear-breaks", true)) { rod.survival.hold(p, it); return; }
         if (p.body.getEquipment().getItemInMainHand().getType() != it.getType()) p.body.getEquipment().setItemInMainHand(it.clone());
     }
 
     private boolean canRiptide(NullRod.Pair p) {
-        if (c().getBoolean("riptide-anywhere", true)) return true;
+        if (c().getBoolean("riptide-anywhere", true) && !physics()) return true;
         Location l = p.body.getLocation();
         return l.getBlock().isLiquid() || (l.getWorld().hasStorm() && l.getWorld().getHighestBlockYAt(l) <= l.getBlockY());
     }
@@ -613,9 +643,15 @@ final class SupremeAI implements Listener {
         if (to.lengthSquared() > 0.01) s.dash = s.dash.clone().multiply(0.75).add(to.normalize().multiply(0.25)).normalize(); // slight steering
         double speed = c().getDouble("lunge-speed", 1.5);
         Location next = me.clone().add(s.dash.clone().multiply(speed));
-        if (!free(next)) { endDash(p, s, c().getInt("spear-cooldown-ticks", 70)); return; }
-        face(next, s.dash);
-        p.body.teleport(next);
+        if (physics()) {
+            next = me.clone();
+            if (s.t == 1) rod.legs.vel(p, s.dash.clone().multiply(speed * 0.9).setY(0.15));
+            if (s.t > 2 && p.body.isOnGround() && p.body.getVelocity().setY(0).length() < 0.15) { endDash(p, s, c().getInt("spear-cooldown-ticks", 70)); return; }
+        } else {
+            if (!free(next)) { endDash(p, s, c().getInt("spear-cooldown-ticks", 70)); return; }
+            face(next, s.dash);
+            p.body.teleport(next);
+        }
         next.getWorld().spawnParticle(Particle.SWEEP_ATTACK, next.clone().add(0, 1, 0), 1, 0, 0, 0, 0);
         if (next.distance(t.getLocation()) < 2.2) {
             double dmg = c().getDouble("spear-damage", 10.0) + speed * c().getDouble("lunge-bonus", 4.0);
@@ -647,9 +683,15 @@ final class SupremeAI implements Listener {
         if (to.lengthSquared() > 0.01) s.dash = s.dash.clone().multiply(0.8).add(to.normalize().multiply(0.2)).normalize();
         double speed = c().getDouble("riptide-speed", 2.2);
         Location next = me.clone().add(s.dash.clone().multiply(speed));
-        if (!free(next)) { endDash(p, s, c().getInt("riptide-cooldown-ticks", 120)); return; }
-        face(next, s.dash);
-        p.body.teleport(next);
+        if (physics()) {
+            next = me.clone();
+            if (s.t == 1) rod.legs.vel(p, s.dash.clone().multiply(speed * 1.4));
+            else if (s.t > 3 && p.body.isOnGround()) { endDash(p, s, c().getInt("riptide-cooldown-ticks", 120)); return; }
+        } else {
+            if (!free(next)) { endDash(p, s, c().getInt("riptide-cooldown-ticks", 120)); return; }
+            face(next, s.dash);
+            p.body.teleport(next);
+        }
         next.getWorld().spawnParticle(Particle.SPLASH, next.clone().add(0, 1, 0), 12, 0.3, 0.3, 0.3, 0.1);
         next.getWorld().spawnParticle(Particle.BUBBLE_POP, next.clone().add(0, 1, 0), 6, 0.3, 0.3, 0.3, 0.05);
         if (next.distance(t.getLocation().add(0, 1, 0)) < 2.3) {
@@ -851,6 +893,13 @@ final class SupremeAI implements Listener {
         double d = to.length();
         if (d < a().getDouble("engage-distance", 10) || s.t > 20 * 90) { endRun(p, s); return; }
         Vector dir = to.multiply(1 / Math.max(d, 0.01));
+        if (physics()) {
+            Legs.W lw = rod.legs.w(p);
+            rod.legs.walkTo(p, t.getLocation(), Math.max(2, a().getDouble("engage-distance", 10) - 2), rod.legs.speed(p, true));
+            if (lw.fails >= 3 && s.pearlCd <= 0) { s.pearlCd = 60; lw.fails = 0; throwPearl(p, t); }
+            if (s.t % 10 == 0) me.getWorld().playSound(me, Sound.BLOCK_GRASS_STEP, 0.6f, 1.2f);
+            return;
+        }
         double speed = a().getDouble("run-speed", 0.9);
         Location g = step(me.clone().add(dir.clone().multiply(speed)), me.getY());
         if (g == null) {
@@ -901,10 +950,7 @@ final class SupremeAI implements Listener {
 
         if (p.body.getHealth() < maxHp(p) * c().getDouble("gapple-below", 0.4) && s.gappleCd <= 0) {
             s.gappleCd = c().getInt("gapple-cooldown-seconds", 30) * 20;
-            eat(p);
-            p.manual = false;
-            p.brain.setVelocity(dir.clone().multiply(-0.7).setY(0.3));
-            return;
+            if (eat(p)) { p.manual = false; bvel(p, dir.clone().multiply(-0.7).setY(0.3)); return; }
         }
         if (d > c().getDouble("pearl-distance", 24) && s.pearlCd <= 0) {
             s.pearlCd = c().getInt("pearl-cooldown-seconds", 10) * 20;
@@ -920,9 +966,10 @@ final class SupremeAI implements Listener {
                 Vector want = slot.subtract(me.toVector()).setY(0);
                 if (want.lengthSquared() > 0.09) {
                     Location g = step(me.clone().add(want.normalize().multiply(0.28)), me.getY());
-                    if (g != null) { face(g, dir); p.body.teleport(g); }
-                } else { Location f = me.clone(); face(f, dir); p.body.teleport(f); }
+                    if (g != null) { face(g, dir); mv(p, g); }
+                } else { Location f = me.clone(); face(f, dir); mv(p, f); }
             } else { // too far: run in
+                if (physics()) { rod.legs.chase(p, t, 4, true); return; }
                 Location g = step(me.clone().add(dir.clone().multiply(0.6)), me.getY());
                 if (g != null) { face(g, dir); p.body.teleport(g); }
             }
@@ -955,10 +1002,10 @@ final class SupremeAI implements Listener {
                 if (l > 0.01 && l < 1.2) push.add(away.multiply((1.2 - l) / l));
             }
             if (role == 0 && --s.strafeT <= 0) { s.strafeDir = -s.strafeDir; s.strafeT = 15 + R().nextInt(25); }
-            Vector v = p.brain.getVelocity();
+            Vector v = cvel(p);
             if (want.lengthSquared() > 0.04) want.normalize().multiply(0.1);
             if (s.wtap > 0) { s.wtap--; want = dir.clone().multiply(-0.12); } // W-tap: step back after a hit
-            p.brain.setVelocity(new Vector(v.getX() + want.getX() + push.getX() * 0.08, v.getY(), v.getZ() + want.getZ() + push.getZ() * 0.08));
+            bvel(p, new Vector(v.getX() + want.getX() + push.getX() * 0.08, v.getY(), v.getZ() + want.getZ() + push.getZ() * 0.08));
         }
 
         // Crit: jump, then hit on the way down - timed for when the target can take damage.
@@ -966,7 +1013,7 @@ final class SupremeAI implements Listener {
         if (d < 3.3 && Math.abs(dy) < 2.2 && !s.critPending && s.hitCd <= 0 && hittable(t)) {
             s.critPending = true;
             s.critT = 6;
-            if (p.brain.isOnGround()) p.brain.setVelocity(p.brain.getVelocity().setY(0.42));
+            if (grounded(p)) bvel(p, cvel(p).setY(0.42));
         }
         if (s.critPending && --s.critT <= 0) {
             if (!hittable(t) && ++s.waitHit < 6) { s.critT = 1; return; }
@@ -1001,6 +1048,7 @@ final class SupremeAI implements Listener {
     private boolean placeWeb(NullRod.Pair p, LivingEntity t) {
         org.bukkit.block.Block b = t.getLocation().getBlock();
         if (!b.getType().isAir()) return false;
+        if (rod.survival != null && !rod.survival.take(p, "web")) return false;
         b.setType(Material.COBWEB, false);
         webs.put(b, System.currentTimeMillis() + c().getInt("web-seconds", 5) * 1000L);
         p.body.swingOffHand();
@@ -1063,13 +1111,7 @@ final class SupremeAI implements Listener {
         endFlight(p, s);
         if (s.wraith) hold(p, s.mace);
         p.manual = true;
-        EntityEquipment eq = p.body.getEquipment();
-        if (s.chest == null) {
-            s.chest = eq.getChestplate();
-            ItemStack ely = new ItemStack(Material.ELYTRA);
-            ely.addUnsafeEnchantment(Enchantment.UNBREAKING, 3);
-            eq.setChestplate(ely);
-        }
+        wearElytra(p, s);
         World from = p.body.getWorld();
         from.spawnParticle(Particle.REVERSE_PORTAL, p.body.getLocation().add(0, 1, 0), 60, 0.4, 1, 0.4, 0.1);
         p.body.teleport(start);
@@ -1094,7 +1136,7 @@ final class SupremeAI implements Listener {
         Location next = me.clone().add(dir.clone().multiply(speed));
         if (!free(next)) next = me.clone().add(0, 1.2, 0); // mountain in the way: climb
         face(next, dir);
-        p.body.teleport(next);
+        flyMv(p, next);
         next.getWorld().spawnParticle(Particle.CLOUD, next.clone().add(0, 0.8, 0), 2, 0.1, 0.1, 0.1, 0.01);
         if (s.t % 20 == 0) next.getWorld().playSound(next, Sound.ITEM_ELYTRA_FLYING, 0.8f, 1.3f);
     }

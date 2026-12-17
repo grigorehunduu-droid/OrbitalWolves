@@ -99,6 +99,8 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     private final NamespacedKey rodKey, sizeKey, pearlKey, commanderKey, royalKey, royalGivenKey, supremeKey, wraithKey;
     final SupremeAI supremeAI;
     final SquadAI squad;
+    final Legs legs;
+    Survival survival;
     private final Map<UUID, Pair> byBrain = new HashMap<>();
     private final Map<UUID, Pair> byBody = new HashMap<>();
     private final Map<UUID, Long> cooldown = new HashMap<>();
@@ -114,9 +116,16 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         this.supremeKey = new NamespacedKey(plugin, "supreme_rod");
         this.wraithKey = new NamespacedKey(plugin, "wraith_rod");
         Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 1L, 1L);
+        this.legs = new Legs(plugin, this);
         this.supremeAI = new SupremeAI(plugin, this);
         this.squad = new SquadAI(plugin, this);
+        this.survival = new Survival(plugin, this);
     }
+
+    /** Every fake player alive right now. */
+    java.util.Collection<Pair> pairs() { return byBrain.values(); }
+
+    private boolean physics() { return plugin.getConfig().getBoolean("survival.physics", true); }
 
     Pair pairOfBody(UUID id) { return byBody.get(id); }
 
@@ -935,6 +944,9 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             w.setSilent(true);
             w.setPersistent(false);
             w.setAdult();
+            w.setCollidable(false); // the brain never pushes the body around
+            var ms = w.getAttribute(Attribute.MOVEMENT_SPEED);
+            if (ms != null && physics()) ms.setBaseValue(0); // the body walks (real physics), not the wolf
             if (spd > 0) w.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, inf, spd - 1, false, false));
             if (str > 0) w.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, inf, str - 1, false, false));
         });
@@ -944,8 +956,8 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             m.customName(Component.text(name));
             m.setCustomNameVisible(true);
             try { m.setDescription(null); } catch (Throwable ignored) { m.setDescription(Component.empty()); }
-            m.setGravity(false);
-            m.setImmovable(true);
+            if (physics()) Legs.physical(m); // gravity, collisions, knockback - like a player
+            else { m.setGravity(false); m.setImmovable(true); }
             m.setPersistent(false);
             var maxHp = m.getAttribute(Attribute.MAX_HEALTH);
             if (maxHp != null) maxHp.setBaseValue(hp);
@@ -1005,6 +1017,8 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     }
 
     private void remove(Pair p) {
+        if (survival != null) survival.gone(p);
+        legs.forget(p);
         byBrain.remove(p.brain.getUniqueId());
         byBody.remove(p.body.getUniqueId());
         if (p.brain.isValid()) p.brain.remove();
@@ -1021,6 +1035,21 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
                 continue;
             }
             if (p.brain.isSitting()) p.brain.setSitting(false);
+            if (physics()) {
+                // the body is the real thing (walks, falls, gets knocked back); the invisible brain just stays inside it
+                p.brain.teleport(p.body.getLocation());
+                p.brain.setVelocity(new Vector(0, 0, 0));
+                if (p.manual || p.worker) continue; // an AI is steering this one itself
+                LivingEntity t = p.brain.getTarget() instanceof LivingEntity le && le.isValid() && !le.isDead()
+                        && le.getWorld().equals(p.body.getWorld()) && !isFriendly(p.owner, le) ? le : null;
+                if (t != null) legs.chase(p, t, 2.4, true);
+                else {
+                    Player o = Bukkit.getPlayer(p.owner);
+                    if (o != null && !o.isDead()) legs.followOwner(p, o, 3.5);
+                    else legs.brake(p);
+                }
+                continue;
+            }
             if (p.manual) { // AI is flying the body: keep the invisible brain with it
                 p.brain.teleport(p.body.getLocation());
                 p.brain.setVelocity(new Vector(0, 0, 0));
@@ -1058,7 +1087,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             if (p.noBite) return; // the Supreme AI does its own hitting
             if (!(victim instanceof LivingEntity target) || friendly(p, victim)) return;
             p.body.swingMainHand();
-            double dmg = p.damage >= 0 ? p.damage : cfg().getDouble("damage", 17.0);
+            double dmg = (p.damage >= 0 ? p.damage : cfg().getDouble("damage", 17.0)) * Survival.handFactor(p);
             Bukkit.getScheduler().runTask(plugin, () -> {
                 if (!target.isValid() || !p.body.isValid()) return;
                 target.damage(dmg, DamageSource.builder(DamageType.MOB_ATTACK)
@@ -1091,7 +1120,8 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         if (asBody != null) {
             if (asBody.worker && plugin.getConfig().getBoolean("workers.invulnerable", true)) { e.setCancelled(true); return; }
             switch (e.getCause()) {
-                case SUFFOCATION, FALL, CRAMMING, DROWNING -> { e.setCancelled(true); return; }
+                case CRAMMING -> { e.setCancelled(true); return; }
+                case SUFFOCATION, FALL, DROWNING -> { if (!physics()) { e.setCancelled(true); return; } } // real players get these too
                 default -> { }
             }
             if (e instanceof EntityDamageByEntityEvent by) {
@@ -1118,6 +1148,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         if (p == null) return;
         e.getDrops().clear();
         e.setDroppedExp(0);
+        if (survival != null) survival.onDeath(p, e);
         if (p.dropGear && cfg().getBoolean("drop-gear", true)) {
             EntityEquipment eq = p.body.getEquipment();
             for (ItemStack it : new ItemStack[]{eq.getHelmet(), eq.getChestplate(), eq.getLeggings(), eq.getBoots(), eq.getItemInMainHand()})

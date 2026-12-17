@@ -185,7 +185,8 @@ final class SquadAI implements Listener {
         return it;
     }
 
-    private static void hold(NullRod.Pair p, ItemStack it) {
+    private void hold(NullRod.Pair p, ItemStack it) {
+        if (it != null && rod.survival != null && rod.survival.cfg().getBoolean("gear-breaks", true)) { rod.survival.hold(p, it); return; }
         if (it == null) return;
         if (p.body.getEquipment().getItemInMainHand().getType() != it.getType()) p.body.getEquipment().setItemInMainHand(it.clone());
     }
@@ -234,7 +235,7 @@ final class SquadAI implements Listener {
                 p.manual = false;
             }
         }
-        if (ticks % 5 == 0) workerDefense(now);
+        if (physics() || ticks % 5 == 0) workerDefense(now);
     }
 
     // ---------------------------------------------------------------- who to fight
@@ -340,6 +341,10 @@ final class SquadAI implements Listener {
         Location me = p.body.getLocation();
         Vector to = slot.toVector().subtract(me.toVector()).setY(0);
         double d = to.length();
+        if (physics() && !(tp && d > 64)) {
+            if (rod.legs.walkTo(p, slot, 0.45, rod.legs.speed(p, d > 6 || maxSpeed > 0.45))) Legs.face(p, face);
+            return;
+        }
         if (tp && (d > 28 || Math.abs(slot.getY() - me.getY()) > 12)) {
             Location g = SupremeAI.ground(slot.clone(), slot.getY());
             if (!SupremeAI.free(g)) g = slot.clone();
@@ -368,7 +373,8 @@ final class SquadAI implements Listener {
     }
 
     /** Standing still: drop to the ground if floating. */
-    private static void settle(NullRod.Pair p) {
+    private void settle(NullRod.Pair p) {
+        if (physics()) return; // gravity does it
         Location me = p.body.getLocation();
         if (me.clone().add(0, -0.1, 0).getBlock().isPassable()) {
             Location g = SupremeAI.step(me, me.getY());
@@ -443,14 +449,14 @@ final class SquadAI implements Listener {
         // Commander: leap and smash the ground (mace).
         if (s.role == Role.COMMANDER) {
             if (s.leaping) {
-                if (!p.brain.isOnGround()) s.wasAir = true;
-                else if (s.wasAir) { smash(p, t); s.leaping = false; s.wasAir = false; }
+                if (!grounded(p)) s.wasAir = true;
+                else if (s.wasAir) { p.body.setFallDistance(0); smash(p, t); s.leaping = false; s.wasAir = false; }
                 else if (s.leapCd < cfg().getInt("leap-cooldown-seconds", 7) * 20 - 30) s.leaping = false; // never took off
-            } else if (s.leapCd <= 0 && d > 3.5 && d < 12 && Math.abs(dy) < 4 && p.brain.isOnGround()) {
+            } else if (s.leapCd <= 0 && d > 3.5 && d < 12 && Math.abs(dy) < 4 && grounded(p)) {
                 s.leaping = true;
                 s.wasAir = false;
                 s.leapCd = cfg().getInt("leap-cooldown-seconds", 7) * 20;
-                p.brain.setVelocity(dir.clone().multiply(Math.min(1.2, d * 0.12)).setY(0.95));
+                bvel(p, dir.clone().multiply(Math.min(1.2, d * 0.12)).setY(0.95));
                 p.body.getWorld().playSound(me, Sound.ENTITY_WIND_CHARGE_WIND_BURST, 1f, 0.8f);
             }
         }
@@ -476,15 +482,15 @@ final class SquadAI implements Listener {
             }
             if (want.lengthSquared() > 0.04) want.normalize().multiply(0.1);
             if (s.wtap > 0) { s.wtap--; want = dir.clone().multiply(-0.12); } // W-tap: step back after a hit
-            Vector v = p.brain.getVelocity();
-            p.brain.setVelocity(new Vector(v.getX() + want.getX() + push.getX() * 0.09, v.getY(), v.getZ() + want.getZ() + push.getZ() * 0.09));
+            Vector v = cvel(p);
+            bvel(p, new Vector(v.getX() + want.getX() + push.getX() * 0.09, v.getY(), v.getZ() + want.getZ() + push.getZ() * 0.09));
         }
 
         // Crit: jump, then hit on the way down - timed for when the enemy can take damage.
         if (d < 3.3 && Math.abs(dy) < 2.2 && !s.critPending && s.hitCd <= 0 && SupremeAI.hittable(t)) {
             s.critPending = true;
             s.critT = 6;
-            if (p.brain.isOnGround()) p.brain.setVelocity(p.brain.getVelocity().setY(0.42));
+            if (grounded(p)) bvel(p, cvel(p).setY(0.42));
         }
         if (s.critPending && --s.critT <= 0) {
             if (!SupremeAI.hittable(t) && ++s.waitHit < 6) { s.critT = 1; return; }
@@ -500,7 +506,7 @@ final class SquadAI implements Listener {
     }
 
     private void hit(NullRod.Pair p, LivingEntity t) {
-        double dmg = (p.damage >= 0 ? p.damage : rod.cfg().getDouble("damage", 17.0)) * cfg().getDouble("crit-multiplier", 1.0);
+        double dmg = (p.damage >= 0 ? p.damage : rod.cfg().getDouble("damage", 17.0)) * cfg().getDouble("crit-multiplier", 1.0) * Survival.handFactor(p);
         p.body.swingMainHand();
         t.damage(dmg, DamageSource.builder(DamageType.MOB_ATTACK).withCausingEntity(p.body).withDirectEntity(p.body).build());
         t.setFireTicks(Math.max(t.getFireTicks(), 160));
@@ -556,9 +562,13 @@ final class SquadAI implements Listener {
         hold(p, s.bow);
         double ang = s.idx * 2.1 + ticks * 0.008, rad = 10;
         Location slot = t.getLocation().clone().add(Math.cos(ang) * rad, 0, Math.sin(ang) * rad);
-        if (d > 7 && d < 16) { Location f = p.body.getLocation(); SupremeAI.face(f, t.getEyeLocation().toVector().subtract(p.body.getEyeLocation().toVector())); p.body.teleport(f); settle(p); }
+        if (d > 7 && d < 16) {
+            Vector look = t.getEyeLocation().toVector().subtract(p.body.getEyeLocation().toVector());
+            if (physics()) { rod.legs.brake(p); Legs.face(p, look); }
+            else { Location f = p.body.getLocation(); SupremeAI.face(f, look); p.body.teleport(f); settle(p); }
+        }
         else walk(p, s, slot, dir, 0.35);
-        if (s.shootCd <= 0 && d < 40 && p.body.hasLineOfSight(t)) {
+        if (s.shootCd <= 0 && d < 40 && p.body.hasLineOfSight(t) && (rod.survival == null || rod.survival.take(p, "arrow"))) {
             s.shootCd = cfg().getInt("shoot-cooldown-ticks", 28);
             Location eye = p.body.getEyeLocation();
             double dist = eye.distance(t.getEyeLocation());
@@ -649,6 +659,20 @@ final class SquadAI implements Listener {
             if (breakable(head)) head.breakNaturally();
             return;
         }
+        if (physics()) {
+            if (!p.body.isOnGround()) { s.workCd = 1; return; }
+            if (rod.survival != null && !rod.survival.take(p, "block")) return; // out of blocks
+            rod.legs.vel(p, new Vector(0, 0.42, 0)); // jump...
+            Legs.face(p, new Vector(dir.getX(), -3, dir.getZ()));
+            Bukkit.getScheduler().runTaskLater(plugin, () -> { // ...and place the block under the feet at the top
+                if (!p.body.isValid() || !feet.isPassable() || !p.body.getLocation().getBlock().getRelative(BlockFace.UP).isPassable()) return;
+                if (p.body.getLocation().getY() < feet.getY() + 1.0) return;
+                p.body.swingMainHand();
+                feet.setType(buildBlock(feet.getWorld()));
+                feet.getWorld().playSound(feet.getLocation(), Sound.BLOCK_STONE_PLACE, 1f, 1f);
+            }, 5L);
+            return;
+        }
         p.body.swingMainHand();
         feet.setType(buildBlock(me.getWorld()));
         me.getWorld().playSound(me, Sound.BLOCK_STONE_PLACE, 1f, 1f);
@@ -670,12 +694,12 @@ final class SquadAI implements Listener {
         if (s.workCd > 0) return;
         s.workCd = 8;
         Block below = me.getBlock().getRelative(BlockFace.DOWN);
-        if (below.isPassable()) { p.body.teleport(me.clone().add(0, -1, 0)); return; }
+        if (below.isPassable()) { if (!physics()) p.body.teleport(me.clone().add(0, -1, 0)); return; }
         if (!breakable(below)) return;
         p.body.swingMainHand();
         below.getWorld().playSound(below.getLocation(), Sound.BLOCK_STONE_BREAK, 1f, 1f);
         below.breakNaturally(new ItemStack(Material.NETHERITE_PICKAXE));
-        p.body.teleport(me.clone().add(0, -1, 0));
+        if (!physics()) p.body.teleport(me.clone().add(0, -1, 0));
     }
 
     /** Can't get through: break the first block between them and the enemy. */
@@ -700,7 +724,13 @@ final class SquadAI implements Listener {
 
     // ---------------------------------------------------------------- tricks
 
+    private boolean physics() { return plugin.getConfig().getBoolean("survival.physics", true); }
+    private void bvel(NullRod.Pair p, Vector v) { if (!physics()) bvel(p, v); else if (!Legs.hurt(p)) rod.legs.vel(p, v); }
+    private Vector cvel(NullRod.Pair p) { return physics() ? p.body.getVelocity() : cvel(p); }
+    private boolean grounded(NullRod.Pair p) { return physics() ? p.body.isOnGround() : grounded(p); }
+
     private void eat(NullRod.Pair p) {
+        if (rod.survival != null && !rod.survival.gapple(p)) return; // none left
         World w = p.body.getWorld();
         for (int i = 0; i < 4; i++)
             Bukkit.getScheduler().runTaskLater(plugin, () -> { if (p.body.isValid()) w.playSound(p.body.getLocation(), Sound.ENTITY_GENERIC_EAT, 1f, 1f); }, i * 4L);
@@ -713,6 +743,7 @@ final class SquadAI implements Listener {
     }
 
     private void throwPearl(NullRod.Pair p, LivingEntity t) {
+        if (rod.survival != null && !rod.survival.take(p, "pearl")) return; // out of pearls
         Location eye = p.body.getLocation().add(0, 1.6, 0);
         Vector to = t.getLocation().add(0, 1, 0).toVector().subtract(eye.toVector());
         double dist = to.length();
@@ -741,6 +772,7 @@ final class SquadAI implements Listener {
         p.body.teleport(l);
         l.getWorld().spawnParticle(Particle.PORTAL, l.clone().add(0, 1, 0), 50, 0.3, 0.8, 0.3, 0.6);
         l.getWorld().playSound(l, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 0.7f);
+        if (physics()) { p.body.setFallDistance(0); p.body.damage(5, DamageSource.builder(DamageType.FALL).build()); }
     }
 
     /** Side-step arrows shot by the enemy they are fighting (shields just block instead). */
@@ -750,12 +782,12 @@ final class SquadAI implements Listener {
         if (rod.pairOfBody(shooter.getUniqueId()) != null) return;
         for (Map.Entry<NullRod.Pair, S> en : all.entrySet()) {
             NullRod.Pair p = en.getKey();
-            if (p.manual || en.getValue().role == Role.SHIELD || p.brain.getTarget() != shooter || !p.brain.isOnGround() || R().nextDouble() > 0.6) continue;
+            if (p.manual || en.getValue().role == Role.SHIELD || p.brain.getTarget() != shooter || !grounded(p) || R().nextDouble() > 0.6) continue;
             Vector to = p.body.getLocation().toVector().subtract(shooter.getLocation().toVector()).setY(0);
             if (to.lengthSquared() < 0.01) continue;
             to.normalize();
             int side = R().nextBoolean() ? 1 : -1;
-            p.brain.setVelocity(new Vector(-to.getZ() * side, 0, to.getX() * side).multiply(0.7).setY(0.3));
+            bvel(p, new Vector(-to.getZ() * side, 0, to.getX() * side).multiply(0.7).setY(0.3));
         }
     }
 
@@ -952,6 +984,18 @@ final class SquadAI implements Listener {
             Location me = w.body.getLocation(), tl = t.getLocation();
             Vector to = tl.toVector().subtract(me.toVector()).setY(0);
             double d = to.length();
+            if (physics()) {
+                if (d > 2.2) rod.legs.chase(w, t, 2.0, true);
+                else {
+                    rod.legs.brake(w);
+                    Legs.face(w, to);
+                    if (SupremeAI.hittable(t)) {
+                        w.body.swingMainHand();
+                        t.damage(cfg().getDouble("worker-damage", 7.0) * Survival.handFactor(w), DamageSource.builder(DamageType.MOB_ATTACK).withCausingEntity(w.body).withDirectEntity(w.body).build());
+                    }
+                }
+                continue;
+            }
             if (d > 2.2) {
                 for (int i = 0; i < 5 && d > 2.2; i++) { // 5 ticks of walking at once (runs every 5 ticks)
                     Location g = SupremeAI.step(me.clone().add(to.clone().multiply(Math.min(0.4, d) / d)), me.getY());

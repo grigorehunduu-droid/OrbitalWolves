@@ -286,7 +286,7 @@ workers:
   cooldown-seconds: 10
   load-chunks: true # keep the chunks around every Worker loaded, so they work with nobody near
   load-chunk-radius: 1 # 1 = the chunk they stand in + the 8 around it
-  invulnerable: true
+  invulnerable: false   # full survival: they can get hurt, fall, drown and die
   walk-speed: 0.25 # blocks per tick when walking (a sprinting player is about 0.28)
   reach: 4.5 # how far they reach to break or place, like a player
   path-max-nodes: 2500 # how hard they look for a way (lower = less lag)
@@ -311,3 +311,36 @@ workers:
     timeout-minutes: 30       # give up on things they can't find after this long
     hunt-mobs: true           # kill mobs for drops (wool, string, leather, slime...). Never pets, named, babies, leashed, penned, or the last 2 nearby
     mob-damage: 20.0          # damage per hit
+
+# Fake players live like real survival players (all of them: Nulls, Guards, Supreme, Wraiths, Assassins, Workers)
+survival:
+  physics: true            # real walking/jumping/falling/swimming/knockback (false = the old way)
+  move-speed: 1.0          # 1.0 = a real player's speed
+  path-max-nodes: 2000
+  path-searches-per-tick: 6
+  hunger: true             # food bar: they get hungry, eat food, heal when full, starve when empty
+  limited-items: true      # pearls, golden apples, rockets, cobwebs, blocks and food run out...
+  restock-distance: 8      # ...and get refilled when they come back near you (not in a fight)
+  pick-up-items: true      # they pick up items; keep useful ones, bring the rest to you
+  gear-breaks: true        # armor, weapons, tools and elytras wear out and break (repaired at restock)
+  drop-items-on-death: true
+  death-messages: true     # "X was slain by Y" in chat
+  tab-list: true           # they show in the Tab player list
+  chat:
+    enabled: true
+    cooldown-seconds: 20   # at most one bot line every 20 seconds (whole server)
+    kill-chance: 0.4
+    idle-chance: 0.3
+    hello-chance: 0.03
+    kill: ["gg", "ez", "gg ez", "lol", "too easy", "gg wp", "rip"]
+    hurt: ["bro", "help", "wait", "im low", "ouch", "nah"]
+    hello: ["hi", "o/", "hello", "yo", "lets go"]
+    idle: ["lol", "anyone wanna fight?", "brb", "nice base", "who wants to duel", "this server is fun", "hmm", "gg"]
+  kits:                    # what each one carries (the most they get back at a restock)
+    null: {food: 16, gapple: 2, pearl: 4, block: 32, arrow: 64}
+    royal: {food: 16, gapple: 2, pearl: 4, block: 32, arrow: 64}
+    commander: {food: 16, gapple: 4, pearl: 8, block: 32}
+    supreme: {food: 32, gapple: 8, pearl: 16, rocket: 64, block: 32}
+    wraith: {food: 16, gapple: 4, pearl: 8, rocket: 32}
+    assassin: {food: 16, gapple: 4, pearl: 8, web: 16, block: 16}
+    worker: {food: 32, pearl: 4, block: 64, tools: 3}

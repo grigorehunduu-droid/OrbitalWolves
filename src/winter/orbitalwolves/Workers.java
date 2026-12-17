@@ -145,7 +145,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         int chase;
         // walking: a path of block cells (feet positions) and where it leads
         List<Long> path;
-        int pi, pathAge, fails;
+        int pi, pathAge, fails, stuck;
+        double bestD = Double.MAX_VALUE;
         long goalKey = Long.MIN_VALUE;
         Location goalPoint;
         boolean giveUp;
@@ -478,7 +479,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         if (go(p, s, null, goal, 1.6, null, false, walk() * 1.15) && ticks % 5 == 0) {
             Location l = p.body.getLocation();
             face(l, o.getEyeLocation().toVector());
-            p.body.teleport(l);
+            p.body.setRotation(l.getYaw(), l.getPitch());
         }
         s.giveUp = false;
     }
@@ -488,8 +489,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             s.target = next(j);
             s.breakT = -1;
             if (s.target == null) { if (j.scanDone) follow(p, o, i, n); return; }
-            ItemStack t = toolFor(s.target.getType(), j.kind);
-            if (p.body.getEquipment().getItemInMainHand().getType() != t.getType()) p.body.getEquipment().setItemInMainHand(t.clone());
+            holdTool(p, toolFor(s.target.getType(), j.kind));
         }
         Block b = s.target;
         if (!stillValid(j, b)) { s.target = null; return; }
@@ -744,6 +744,22 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         return best;
     }
 
+    private boolean physics() { return plugin.getConfig().getBoolean("survival.physics", true); }
+
+    private void holdTool(NullRod.Pair p, ItemStack tool) {
+        if (rod.survival != null && physics()) rod.survival.hold(p, tool);
+        else if (p.body.getEquipment().getItemInMainHand().getType() != tool.getType()) p.body.getEquipment().setItemInMainHand(tool.clone());
+    }
+
+    /** Throw a real ender pearl at a spot (false = no pearls left). */
+    private boolean throwPearl(NullRod.Pair p, WS s, Location to) {
+        if (rod.survival != null && !rod.survival.take(p, "pearl")) return false;
+        rod.legs.throwPearl(p, to);
+        s.delay = 30; // wait for it to land
+        s.path = null;
+        return true;
+    }
+
     private void pearlTo(NullRod.Pair p, Location to, Vector look) {
         Location from = p.body.getLocation();
         from.getWorld().playSound(from, Sound.ENTITY_ENDER_PEARL_THROW, 0.8f, 0.8f);
@@ -756,7 +772,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     }
 
     /** Not on the ground: fall (like gravity). true = falling this tick. */
-    private static boolean fall(NullRod.Pair p) {
+    private boolean fall(NullRod.Pair p) {
+        if (physics()) return !p.body.isOnGround() && !p.body.isInWater() && !Tag.CLIMBABLE.isTagged(p.body.getLocation().getBlock().getType());
         Location l = p.body.getLocation();
         World w = l.getWorld();
         Block feet = l.getBlock();
@@ -808,7 +825,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             if (atGoal(w, fx, fy, fz, t, point, radius)) {
                 s.path = null;
                 s.fails = 0;
-                if (t != null && ticks % 4 == 0) { Location l = p.body.getLocation(); face(l, look); p.body.teleport(l); }
+                if (physics()) rod.legs.brake(p);
+                if (t != null && ticks % 4 == 0) { Location l = p.body.getLocation(); face(l, look); p.body.setRotation(l.getYaw(), l.getPitch()); }
                 return true;
             }
             if (searches >= c().getInt("path-searches-per-tick", 4)) return false; // wait a tick, spread the work
@@ -816,7 +834,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             List<Long> path = search(w, fx, fy, fz, t, point, radius, dig);
             if (path == null || path.isEmpty()) {
                 Location to = findStand(w, ref, t, point, radius, 4);
-                if (t != null && dig != null && t.getY() > fy + 2) { // too high: get under it, then pillar up with dirt
+                if (t != null && (dig != null || (flyFallback && physics())) && t.getY() > fy + 2) { // too high: get under it, then pillar up with dirt
                     double hx = t.getX() + 0.5 - cur.getX(), hz = t.getZ() + 0.5 - cur.getZ();
                     if (hx * hx + hz * hz <= 9) { if (pillarUp(p, s)) return false; }
                     else {
@@ -824,8 +842,13 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                         if (near != null && !near.isEmpty()) { s.path = near; s.pi = 0; s.pathAge = 0; return false; }
                     }
                 }
-                if (to != null && (t != null || cur.distanceSquared(to) > 36)) { pearlTo(p, to, look); return false; }
-                if (flyFallback && t != null) return fly(p, t.getLocation().add(0.5, 1, 0.5), look, speed);
+                if (physics()) {
+                    if (to != null && (t != null || cur.distanceSquared(to) > 36) && cur.distanceSquared(to) < 40 * 40 && s.delay <= 0 && throwPearl(p, s, to)) return false;
+                    if (s.delay > 0) { s.delay--; return false; }
+                } else {
+                    if (to != null && (t != null || cur.distanceSquared(to) > 36)) { pearlTo(p, to, look); return false; }
+                    if (flyFallback && t != null) return fly(p, t.getLocation().add(0.5, 1, 0.5), look, speed);
+                }
                 if (++s.fails >= 3) s.giveUp = true;
                 return false;
             }
@@ -841,6 +864,19 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         if (ny > fy && !clearStep(p, s, w.getBlockAt(fx, fy + 2, fz), dig)) return false;
         // walk the step
         Location to = new Location(w, nx + 0.5, ny, nz + 0.5);
+        if (physics()) {
+            double ddx = to.getX() - cur.getX(), ddz = to.getZ() - cur.getZ(), dist = Math.sqrt(ddx * ddx + ddz * ddz);
+            if (dist < 0.35 && Math.abs(cur.getY() - ny) < 0.6) {
+                s.pi++; s.stuck = 0; s.bestD = Double.MAX_VALUE;
+                if (s.pi >= s.path.size()) { s.path = null; rod.legs.brake(p); }
+                return false;
+            }
+            double dd = dist + Math.abs(cur.getY() - ny);
+            if (dd < s.bestD - 0.05) { s.bestD = dd; s.stuck = 0; }
+            else if (++s.stuck > 40) { s.path = null; s.stuck = 0; s.bestD = Double.MAX_VALUE; s.fails++; if (s.fails >= 4) s.giveUp = true; return false; }
+            rod.legs.steer(p, to.getX(), ny, to.getZ(), rod.legs.speed(p, speed > walk() * 1.1));
+            return false;
+        }
         double dx = to.getX() - cur.getX(), dz = to.getZ() - cur.getZ(), hd = Math.sqrt(dx * dx + dz * dz);
         double y = cur.getY();
         if (ny > y + 0.01) y = Math.min(ny, y + 0.42);                       // jump up a block
@@ -863,6 +899,23 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         Block feet = w.getBlockAt(x, y, z);
         if (!open(feet) || feet.isLiquid() || !open(w.getBlockAt(x, y + 1, z)) || !open(w.getBlockAt(x, y + 2, z)) || !standable(w, x, y, z)) return false;
         if (s.delay > 0) { s.delay--; return true; }
+        if (physics()) {
+            if (!p.body.isOnGround()) return true;
+            if (rod.survival != null && !rod.survival.take(p, "block")) return false; // no blocks left
+            if (p.body.getEquipment().getItemInMainHand().getType() != Material.DIRT) p.body.getEquipment().setItemInMainHand(new ItemStack(Material.DIRT));
+            rod.legs.vel(p, new Vector(0, 0.42, 0));
+            p.body.setRotation(p.body.getLocation().getYaw(), 90f);
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                if (!p.body.isValid() || !open(feet) || p.body.getLocation().getY() < feet.getY() + 1.0) return;
+                p.body.swingMainHand();
+                feet.setType(Material.DIRT, true);
+                s.pillar.push(feet);
+                w.playSound(feet.getLocation(), Sound.BLOCK_GRAVEL_PLACE, 1f, 0.8f);
+            }, 5L);
+            s.delay = 8;
+            s.fails = 0;
+            return true;
+        }
         if (p.body.getEquipment().getItemInMainHand().getType() != Material.DIRT) p.body.getEquipment().setItemInMainHand(new ItemStack(Material.DIRT));
         p.body.swingMainHand();
         l.setY(y + 1);
@@ -916,12 +969,13 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             s.mining = b;
             s.prog = 0;
             s.mineT = 0;
-            if (p.body.getEquipment().getItemInMainHand().getType() != tool.getType()) p.body.getEquipment().setItemInMainHand(tool.clone());
+            holdTool(p, tool);
             Location l = p.body.getLocation();
             face(l, b.getLocation().add(0.5, 0.5, 0.5).toVector());
-            p.body.teleport(l);
+            p.body.setRotation(l.getYaw(), l.getPitch());
         }
-        s.prog += perTick(b, tool);
+        ItemStack inHand = p.body.getEquipment().getItemInMainHand(); // a broken tool = mining by hand (slow)
+        s.prog += perTick(b, physics() ? (inHand == null || inHand.getType().isAir() ? new ItemStack(Material.STICK) : inHand) : tool);
         if (s.mineT++ % 4 == 0) {
             p.body.swingMainHand();
             Location fx = b.getLocation().add(0.5, 0.5, 0.5);
@@ -932,6 +986,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             s.mining = null;
             s.prog = 0;
             s.delay = c().getInt("break-delay-ticks", 5); // players wait 5 ticks between blocks too
+            if (rod.survival != null) { rod.survival.exhaust(p, 0.005); rod.survival.wear(p, org.bukkit.inventory.EquipmentSlot.HAND, 1); }
             return true;
         }
         crack(p, b, (float) Math.min(0.99, s.prog));
@@ -1603,7 +1658,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             long ck = ((long) (s.target.getX() >> 4) << 32) | ((s.target.getZ() >> 4) & 0xFFFFFFFFL);
             if (j.chunks.add(ck)) j.world.addPluginChunkTicket(s.target.getX() >> 4, s.target.getZ() >> 4, plugin);
             ItemStack t = toolFor(s.target.getType(), Kind.DIG);
-            if (p.body.getEquipment().getItemInMainHand().getType() != t.getType()) p.body.getEquipment().setItemInMainHand(t.clone());
+            holdTool(p, t);
         }
         Block b = s.target;
         if (!j.sources.contains(b.getType())) { s.target = null; return; }
