@@ -105,6 +105,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     final Legs legs;
     Survival survival;
     RealmGuards guards;
+    Tactics tactics;
     private final NamespacedKey totemKey;
     private int ticks;
     private final Map<UUID, Pair> byBrain = new HashMap<>();
@@ -1087,6 +1088,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     private void remove(Pair p) {
         if (survival != null) survival.gone(p);
         legs.forget(p);
+        if (tactics != null) tactics.forget(p);
         byBrain.remove(p.brain.getUniqueId());
         byBody.remove(p.body.getUniqueId());
         if (p.brain.isValid()) p.brain.remove();
@@ -1161,6 +1163,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             e.setCancelled(true);
             if (p.noBite) return; // the Supreme AI does its own hitting
             if (!(victim instanceof LivingEntity target) || friendly(p, victim)) return;
+            if (tactics != null) tactics.axeBreak(p, target); // they block: axe the shield down first
             p.body.swingMainHand();
             double dmg = (p.damage >= 0 ? p.damage : cfg().getDouble("damage", 17.0)) * Survival.handFactor(p);
             Bukkit.getScheduler().runTask(plugin, () -> {
@@ -1213,7 +1216,11 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     public void onTarget(EntityTargetEvent e) {
         if (!byBrain.containsKey(e.getEntity().getUniqueId()) || e.getTarget() == null) return;
         switch (e.getReason()) {
-            case OWNER_ATTACKED_TARGET, TARGET_ATTACKED_OWNER, TARGET_ATTACKED_ENTITY, CUSTOM -> { }
+            case OWNER_ATTACKED_TARGET -> { // you hit a friend from your realm (or an allied one) by accident: they stay out of it
+                Pair p = byBrain.get(e.getEntity().getUniqueId());
+                if (p != null && p.realm == null && tactics != null && tactics.friends(p.owner, e.getTarget())) e.setCancelled(true);
+            }
+            case TARGET_ATTACKED_OWNER, TARGET_ATTACKED_ENTITY, CUSTOM -> { }
             default -> e.setCancelled(true);
         }
     }

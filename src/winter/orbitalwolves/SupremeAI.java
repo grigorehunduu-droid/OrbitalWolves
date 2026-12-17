@@ -279,6 +279,7 @@ final class SupremeAI implements Listener {
 
     private void hit(NullRod.Pair p, LivingEntity t, boolean crit) {
         double dmg = c().getDouble("melee-damage", 16.0) * (crit ? 1.5 : 1.0) * Survival.handFactor(p); // broken weapon = fists
+        if (rod.tactics != null) rod.tactics.axeBreak(p, t); // shield up: axe it down first
         p.body.swingMainHand();
         t.damage(dmg, DamageSource.builder(DamageType.MOB_ATTACK).withCausingEntity(p.body).withDirectEntity(p.body).build());
         t.setFireTicks(Math.max(t.getFireTicks(), 160));

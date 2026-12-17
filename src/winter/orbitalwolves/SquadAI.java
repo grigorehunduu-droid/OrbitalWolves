@@ -79,7 +79,7 @@ final class SquadAI implements Listener {
         ItemStack mace;
         int hitCd, critT, waitHit, wtap, gappleCd, pearlCd = 60, shootCd, healCd, leapCd = 80, workCd, stuck, strafeDir = 1, strafeT;
         long retreatUntil, shieldDownUntil;
-        double lastD = 999;
+        double lastD = 999, peak;
         ItemStack sword, bow;
     }
 
@@ -461,6 +461,7 @@ final class SquadAI implements Listener {
             s.gappleCd = cfg().getInt("gapple-cooldown-seconds", 30) * 20;
             eat(p);
         }
+        if (s.role == Role.COMMANDER && rod.tactics != null) rod.tactics.commander(p, t, d); // potions, totems, webs, pearls
 
         // Far away: pearl in.
         if (d > cfg().getDouble("pearl-distance", 20) && s.pearlCd <= 0 && s.role != Role.ARCHER && s.role != Role.MEDIC) {
@@ -478,6 +479,7 @@ final class SquadAI implements Listener {
 
         // Enemy up on a pillar / down in a hole / behind a wall: build, dig, break.
         int rank = rank(p, t);
+        if (dy > 2.5 && d < 8 && physics() && rod.legs.windClimb(p, tl)) return; // wind charge up to them
         if (rank < 2 && dy > 2.5 && d < 5 && cfg().getBoolean("build-up", true)) { pillar(p, s, t, d, dir); return; }
         if (rank < 2 && dy < -2.5 && d < 5 && cfg().getBoolean("dig-down", true)) { dig(p, s, t, d, dir); return; }
         if (rank < 3 && d < 10 && cfg().getBoolean("break-walls", true)) {
@@ -501,14 +503,23 @@ final class SquadAI implements Listener {
         // Commander: leap and smash the ground (mace).
         if (s.role == Role.COMMANDER) {
             if (s.leaping) {
-                if (!grounded(p)) s.wasAir = true;
-                else if (s.wasAir) { p.body.setFallDistance(0); smash(p, t); s.leaping = false; s.wasAir = false; }
+                if (!grounded(p)) { s.wasAir = true; s.peak = Math.max(s.peak, p.body.getLocation().getY()); }
+                else if (s.wasAir) {
+                    p.body.setFallDistance(0);
+                    double bonus = Math.min(plugin.getConfig().getDouble("commander-ai.max-smash-bonus", 16), Tactics.maceBonus(s.peak - p.body.getLocation().getY()));
+                    smash(p, t, bonus);
+                    s.leaping = false; s.wasAir = false;
+                }
                 else if (s.leapCd < cfg().getInt("leap-cooldown-seconds", 7) * 20 - 30) s.leaping = false; // never took off
             } else if (s.leapCd <= 0 && d > 3.5 && d < 12 && Math.abs(dy) < 4 && grounded(p)) {
                 s.leaping = true;
                 s.wasAir = false;
                 s.leapCd = cfg().getInt("leap-cooldown-seconds", 7) * 20;
-                bvel(p, dir.clone().multiply(Math.min(1.2, d * 0.12)).setY(0.95));
+                s.peak = me.getY();
+                if (rod.tactics != null) rod.tactics.leaping(p);
+                p.body.swingOffHand(); // wind charge at the feet
+                p.body.getWorld().spawnParticle(Particle.GUST_EMITTER_SMALL, me, 1);
+                bvel(p, dir.clone().multiply(Math.min(1.2, d * 0.12)).setY(plugin.getConfig().getDouble("commander-ai.leap-power", 1.1)));
                 p.body.getWorld().playSound(me, Sound.ENTITY_WIND_CHARGE_WIND_BURST, 1f, 0.8f);
             }
         }
@@ -598,7 +609,9 @@ final class SquadAI implements Listener {
     }
 
     private void hit(NullRod.Pair p, LivingEntity t) {
-        double dmg = (p.damage >= 0 ? p.damage : rod.cfg().getDouble("damage", 17.0)) * cfg().getDouble("crit-multiplier", 1.0) * Survival.handFactor(p);
+        if (rod.tactics != null) rod.tactics.axeBreak(p, t); // shield up: axe it down first
+        double dmg = (p.damage >= 0 ? p.damage : rod.cfg().getDouble("damage", 17.0)) * cfg().getDouble("crit-multiplier", 1.0) * Survival.handFactor(p)
+                * (p.body.hasPotionEffect(org.bukkit.potion.PotionEffectType.STRENGTH) ? 1.2 : 1.0);
         p.body.swingMainHand();
         t.damage(dmg, DamageSource.builder(DamageType.MOB_ATTACK).withCausingEntity(p.body).withDirectEntity(p.body).build());
         t.setFireTicks(Math.max(t.getFireTicks(), 160));
@@ -614,12 +627,15 @@ final class SquadAI implements Listener {
     }
 
     /** Commander lands a leap: shockwave hits the enemy and hostile mobs around. */
-    private void smash(NullRod.Pair p, LivingEntity t) {
+    private void smash(NullRod.Pair p, LivingEntity t) { smash(p, t, 0); }
+
+    /** bonus = extra damage from how far it fell (mace). */
+    private void smash(NullRod.Pair p, LivingEntity t, double bonus) {
         Location at = p.body.getLocation();
         World w = at.getWorld();
         w.playSound(at, Sound.ITEM_MACE_SMASH_GROUND_HEAVY, 2f, 0.8f);
         w.spawnParticle(Particle.EXPLOSION, at.clone().add(0, 0.3, 0), 4, 1, 0.2, 1, 0);
-        double dmg = cfg().getDouble("smash-damage", 14.0);
+        double dmg = cfg().getDouble("smash-damage", 14.0) + bonus;
         for (Entity e : w.getNearbyEntities(at, 3.5, 2.5, 3.5)) {
             if (!(e instanceof LivingEntity le) || (e != t && !(e instanceof Enemy)) || !valid(p, le, 0)) continue;
             le.damage(dmg, DamageSource.builder(DamageType.MOB_ATTACK).withCausingEntity(p.body).withDirectEntity(p.body).build());

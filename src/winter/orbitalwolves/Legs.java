@@ -42,8 +42,8 @@ final class Legs {
         double bestD = Double.MAX_VALUE;
         Block mining;
         double prog;
-        int mineT, minedTick = -9, wallT, placeTick = -99, improviseUntil = -1;
-        boolean dig;
+        int mineT, minedTick = -9, wallT, placeTick = -99, improviseUntil = -1, windCd = -99;
+        boolean dig, tunnel; // tunnel = this path goes through blocks: mine them on the way
     }
 
     private final OrbitalWolves plugin;
@@ -287,6 +287,66 @@ final class Legs {
         return !(b.getState() instanceof org.bukkit.block.TileState);
     }
 
+    /** Blocks people build with. Bots don't tunnel through these (bases stay safe) unless smart.dig-built-blocks is on. */
+    static boolean built(Material m) {
+        String n = m.name();
+        return n.endsWith("PLANKS") || n.contains("BRICK") || n.contains("GLASS") || n.endsWith("_WOOL") || n.contains("CONCRETE")
+                || n.endsWith("GLAZED_TERRACOTTA") || n.endsWith("_STAIRS") || n.endsWith("_SLAB") || n.endsWith("_FENCE") || n.endsWith("_WALL")
+                || n.endsWith("_DOOR") || n.endsWith("_TRAPDOOR") || n.startsWith("POLISHED_") || n.startsWith("SMOOTH_") || n.startsWith("CHISELED_")
+                || n.startsWith("CUT_") || n.startsWith("STRIPPED_") || n.contains("QUARTZ") || n.contains("COPPER") || n.endsWith("_CARPET")
+                || m == Material.BOOKSHELF || m == Material.IRON_BARS || m == Material.HAY_BLOCK || m == Material.GLOWSTONE || m == Material.SEA_LANTERN
+                || m == Material.IRON_BLOCK || m == Material.GOLD_BLOCK || m == Material.DIAMOND_BLOCK || m == Material.EMERALD_BLOCK
+                || m == Material.NETHERITE_BLOCK || m == Material.LAPIS_BLOCK || m == Material.REDSTONE_BLOCK || m == Material.OBSIDIAN
+                || m == Material.TNT || m == Material.SLIME_BLOCK || m == Material.HONEY_BLOCK || m == Material.PURPUR_BLOCK || m == Material.PURPUR_PILLAR;
+    }
+
+    /** Can a bot break this to get where it's going? Not lava-side blocks (lava would pour in), not base blocks. */
+    boolean diggable(Block b) {
+        if (!cfg().getBoolean("smart.dig-to-reach", true) || !breakable(b)) return false;
+        if (!cfg().getBoolean("smart.dig-built-blocks", false) && built(b.getType())) return false;
+        for (org.bukkit.block.BlockFace f : new org.bukkit.block.BlockFace[]{org.bukkit.block.BlockFace.UP, org.bukkit.block.BlockFace.NORTH,
+                org.bukkit.block.BlockFace.SOUTH, org.bukkit.block.BlockFace.EAST, org.bukkit.block.BlockFace.WEST})
+            if (b.getRelative(f).getType() == Material.LAVA) return false;
+        return true;
+    }
+
+    /** Path cost of breaking a block: walking around is always preferred unless it's much longer. */
+    private final Dig tunnelDig = b -> {
+        if (!diggable(b)) return -1;
+        double speed;
+        try { speed = b.getDestroySpeed(PICK, true); } catch (Throwable e) { speed = 35; }
+        double ticks = b.getType().getHardness() * 30 / Math.max(1, speed);
+        return 3 + ticks / 8;
+    };
+
+    /**
+     * Like a player throwing a wind charge at their feet: launch up to a ledge, a tower or an enemy up high.
+     * true = launched.
+     */
+    boolean windClimb(NullRod.Pair p, Location goal) {
+        if (!cfg().getBoolean("smart.wind-climb", true) || !p.body.isOnGround() || hurt(p) || p.body.isInWater()) return false;
+        W s = w(p);
+        if (now() < s.windCd) return false;
+        Location cur = p.body.getLocation();
+        if (!cur.getWorld().equals(goal.getWorld())) return false;
+        double dy = goal.getY() - cur.getY(), hx = goal.getX() - cur.getX(), hz = goal.getZ() - cur.getZ(), hd = Math.sqrt(hx * hx + hz * hz);
+        if (dy < 2.5 || dy > cfg().getDouble("smart.wind-climb-max", 10) || hd > 6) return false;
+        Block feet = cur.getBlock();
+        for (int i = 2, up = (int) Math.ceil(dy) + 2; i <= up; i++) if (!feet.getRelative(0, i, 0).isPassable()) return false; // a roof: no room
+        if (rod.survival != null && !rod.survival.useLimited(p, "wind")) return false;
+        s.windCd = now() + cfg().getInt("smart.wind-climb-cooldown-ticks", 30);
+        double vy = Math.min(1.6, Math.sqrt((dy + 1.5) * 0.19));
+        Vector v = hd > 0.01 ? new Vector(hx / hd, 0, hz / hd).multiply(Math.min(0.35, hd * 0.07)) : new Vector();
+        p.body.setRotation(cur.getYaw(), 90f); // look down, throw it at the feet
+        p.body.swingOffHand();
+        World w = cur.getWorld();
+        w.spawnParticle(org.bukkit.Particle.GUST_EMITTER_SMALL, cur, 1);
+        w.playSound(cur, org.bukkit.Sound.ENTITY_WIND_CHARGE_WIND_BURST, 1f, 1f);
+        p.body.setFallDistance(0);
+        vel(p, v.setY(vy));
+        return true;
+    }
+
     /** Mine a block like a player with an Efficiency V netherite pickaxe: swings, cracks, then it breaks. true = broken. */
     boolean mine(NullRod.Pair p, Block b) {
         W s = w(p);
@@ -365,6 +425,7 @@ final class Legs {
     boolean improvise(NullRod.Pair p, Location goal, boolean dig, double speed) {
         if (!cfg().getBoolean("smart.build-and-dig", true)) return false;
         if (!grounded(goal)) return false; // you are flying / in the air: don't build towers into the sky
+        if (windClimb(p, goal)) return true;
         Location cur = p.body.getLocation();
         World w = cur.getWorld();
         Vector to = goal.toVector().subtract(cur.toVector());
@@ -568,6 +629,22 @@ final class Legs {
             if (s.pi >= s.path.size()) { s.path = null; brake(p); return true; }
             return follow(p, s, speed);
         }
+        if (s.tunnel) { // this way goes through blocks: break what is in the way, head height first (like players)
+            World w = cur.getWorld();
+            int bx = Legs.px(nk), by = Legs.py(nk), bz = Legs.pz(nk), fy = (int) Math.floor(cur.getY() + 0.01);
+            List<Block> check = new ArrayList<>();
+            if (by > fy) check.add(w.getBlockAt(cur.getBlockX(), fy + 2, cur.getBlockZ())); // stepping up: the block over your head
+            for (int yy = Math.max(by + 1, fy + 1); yy >= by; yy--) check.add(w.getBlockAt(bx, yy, bz));
+            for (Block b : check) {
+                if (open(b)) continue;
+                if (!diggable(b)) { s.path = null; s.fails++; return true; }
+                brake(p);
+                mine(p, b);
+                s.stuck = 0;
+                s.age = Math.max(0, s.age - 1);
+                return false;
+            }
+        }
         double d = hd + Math.abs(cur.getY() - ny);
         if (d < s.bestD - 0.05) { s.bestD = d; s.stuck = 0; }
         else if (++s.stuck > 40) { s.path = null; s.fails++; s.improviseUntil = now() + 20; return true; } // not getting closer: look for another way
@@ -603,6 +680,11 @@ final class Legs {
             if (!canSearch()) { steer(p, point.getX(), point.getY(), point.getZ(), speed); return false; }
             int fy = (int) Math.floor(cur.getY() + 0.01);
             s.path = search(cur.getWorld(), cur.getBlockX(), fy, cur.getBlockZ(), near(point, radius), null, cfg().getInt("path-max-nodes", 2000));
+            s.tunnel = false;
+            if (s.path == null && cfg().getBoolean("smart.dig-to-reach", true) && canSearch()) { // no way around: dig through, like a player
+                s.path = search(cur.getWorld(), cur.getBlockX(), fy, cur.getBlockZ(), near(point, radius), tunnelDig, cfg().getInt("path-max-nodes", 2000));
+                s.tunnel = s.path != null;
+            }
             s.pi = 0; s.age = 0; s.stuck = 0; s.bestD = Double.MAX_VALUE;
             if (s.path == null) {
                 s.fails++;
@@ -652,6 +734,7 @@ final class Legs {
             return;
         }
         W s = w(p);
+        if (tl.getY() - me.getY() > 2.5 && d < 8 && windClimb(p, tl)) return;
         walkTo(p, tl, Math.max(1.2, stop), sp, cfg().getBoolean("smart.dig-when-chasing", true));
         if (s.fails >= 4 && d > 10 && d < 40 && rod.survival != null && rod.survival.take(p, "pearl")) { throwPearl(p, tl); s.fails = 0; s.path = null; }
     }

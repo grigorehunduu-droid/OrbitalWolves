@@ -73,6 +73,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
             return true;
         });
         nullRod.guards = new RealmGuards(this, nullRod);
+        nullRod.tactics = new Tactics(this, nullRod);
         getServer().getPluginManager().registerEvents(nullRod.guards, this);
         var rgd = getCommand("realmguard");
         if (rgd != null) { rgd.setExecutor(nullRod.guards); rgd.setTabCompleter(nullRod.guards); }
@@ -194,7 +195,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
     public void onDisable() {
         if (weapons != null) weapons.cleanup();
         if (workers != null) workers.cleanup();
-        if (nullRod != null) { if (nullRod.guards != null) nullRod.guards.shutdown(); nullRod.legs.cleanupWater(); nullRod.supremeAI.cleanup(); nullRod.dismiss(null); }
+        if (nullRod != null) { if (nullRod.guards != null) nullRod.guards.shutdown(); nullRod.legs.cleanupWater(); if (nullRod.tactics != null) nullRod.tactics.clearWebs(true); nullRod.supremeAI.cleanup(); nullRod.dismiss(null); }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)

@@ -112,6 +112,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         final Set<UUID> pqueued = new HashSet<>();
         String lastNote;
         int gatherTicks;
+        boolean travel; // not a real job: lets workers dig through natural blocks to reach a spot
 
         Job(UUID owner, Kind kind, World w, int x1, int y1, int z1, int x2, int y2, int z2, int edge, Location center, int radius) {
             this.owner = owner; this.kind = kind; this.world = w;
@@ -151,7 +152,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         double bestD = Double.MAX_VALUE;
         long goalKey = Long.MIN_VALUE;
         Location goalPoint;
-        boolean giveUp;
+        boolean giveUp, tunnel; // tunnel = the path digs through natural blocks (no way around)
         // breaking like a player: one block at a time, with progress and cracks
         Block mining;
         double prog;
@@ -621,9 +622,23 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         return false;
     }
 
+    private final Map<UUID, Job> travelJobs = new HashMap<>();
+
+    /** A pretend job for walking: dig only natural blocks (stone, dirt, leaves...) when there is no other way. */
+    private Job travel(UUID owner, World w) {
+        Job j = travelJobs.get(owner);
+        if (j == null || j.world != w) {
+            j = new Job(owner, Kind.COLLECT, w, 0, 0, 0, 0, 0, 0, 0, null, 0);
+            j.travel = true;
+            travelJobs.put(owner, j);
+        }
+        return j;
+    }
+
     /** May a worker on this job dig through this block on its way (like a player tunnelling)? */
     private boolean digAllowed(Job j, Block b) {
         if (j == null || !breakable(b) || b.isLiquid() || nearLiquid(b)) return false;
+        if (j.travel) return natural(b) || Tag.LEAVES.isTagged(b.getType());
         int x = b.getX(), y = b.getY(), z = b.getZ();
         boolean inBox = x >= j.x1 && x <= j.x2 && y >= j.y1 && y <= j.y2 && z >= j.z1 && z <= j.z2;
         return switch (j.kind) {
@@ -837,11 +852,17 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             if (searches >= c().getInt("path-searches-per-tick", 4)) return false; // wait a tick, spread the work
             searches++;
             List<Long> path = search(w, fx, fy, fz, t, point, radius, dig);
+            s.tunnel = false;
+            if ((path == null || path.isEmpty()) && physics() && c().getBoolean("dig-to-reach", true)) { // no way around: dig through natural blocks
+                searches++;
+                List<Long> tp = search(w, fx, fy, fz, t, point, radius, travel(p.owner, w));
+                if (tp != null && !tp.isEmpty()) { path = tp; s.tunnel = true; }
+            }
             if (path == null || path.isEmpty()) {
                 Location to = findStand(w, ref, t, point, radius, 4);
                 if (t != null && (dig != null || (flyFallback && physics())) && t.getY() > fy + 2) { // too high: get under it, then pillar up with dirt
                     double hx = t.getX() + 0.5 - cur.getX(), hz = t.getZ() + 0.5 - cur.getZ();
-                    if (hx * hx + hz * hz <= 9) { if (pillarUp(p, s)) return false; }
+                    if (hx * hx + hz * hz <= 9) { if (physics() && rod.legs.windClimb(p, t.getLocation().add(0.5, 0, 0.5))) return false; if (pillarUp(p, s)) return false; }
                     else {
                         List<Long> near = search(w, fx, fy, fz, null, new Location(w, t.getX() + 0.5, fy, t.getZ() + 0.5), 2.5, null);
                         if (near != null && !near.isEmpty()) { s.path = near; s.pi = 0; s.pathAge = 0; return false; }
@@ -865,8 +886,9 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         long nk = s.path.get(s.pi);
         int nx = px(nk), ny = py(nk), nz = pz(nk);
         // break what is in the way first (only on dig jobs)
-        for (int yy = ny; yy <= Math.max(ny + 1, fy + 1); yy++) if (!clearStep(p, s, w.getBlockAt(nx, yy, nz), dig)) return false;
-        if (ny > fy && !clearStep(p, s, w.getBlockAt(fx, fy + 2, fz), dig)) return false;
+        Job stepDig = s.tunnel ? travel(p.owner, w) : dig;
+        for (int yy = ny; yy <= Math.max(ny + 1, fy + 1); yy++) if (!clearStep(p, s, w.getBlockAt(nx, yy, nz), stepDig)) return false;
+        if (ny > fy && !clearStep(p, s, w.getBlockAt(fx, fy + 2, fz), stepDig)) return false;
         // walk the step
         Location to = new Location(w, nx + 0.5, ny, nz + 0.5);
         if (physics()) {
@@ -944,7 +966,9 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             b.getWorld().spawnParticle(Particle.BLOCK, fx, 14, 0.3, 0.3, 0.3, bd);
             b.getWorld().playSound(fx, bd.getSoundGroup().getBreakSound(), 0.8f, 1f);
             b.setType(Material.AIR, true);
-            store(dig, drops);
+            Job into = dig.travel ? jobs.get(dig.owner) : dig;
+            if (into != null && !into.travel) store(into, drops);
+            else for (ItemStack it : drops) b.getWorld().dropItemNaturally(fx, it);
             return true;
         }
         return false;

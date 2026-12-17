@@ -329,9 +329,20 @@ survival:
     build-and-dig: true    # no way through? pillar up, bridge gaps, jump steps
     dig-when-chasing: true # chasing an enemy they mine through walls like a player (never when just following you)
     dig-speed: 1.0         # 1.0 = an Efficiency V netherite pickaxe
-    sprint-jump: true
+    sprint-jump: true
     water-bucket: true      # water clutch on big falls, water on cobwebs they're stuck in
     clutch-fall: 5
+    dig-to-reach: true      # no way around to where they're going: tunnel through (like a player with a pickaxe)
+    dig-built-blocks: false # false = never break building blocks (planks, bricks, glass, wool, concrete...), so bases stay safe
+    wind-climb: true        # wind charge at the feet to fly up to a ledge, a tower or an enemy up high
+    wind-climb-max: 10      # highest climb in blocks
+    wind-climb-cooldown-ticks: 30
+    axe-vs-shield: true     # enemy blocking with a shield: they switch to an axe and knock it down (5 s)
+    dodge-chance: 0.3       # chance to side-step when you swing at them
+    webs: true              # cobweb the enemy's feet
+    web-seconds: 5
+    spare-friends: true     # you hit someone from your realm or an allied realm: your Nulls don't attack them
+    remember-seconds: 60    # who hit you or them: they go after them again on sight for this long
   hunger: true             # food bar: they get hungry, eat food, heal when full, starve when empty
   limited-items: true      # pearls, golden apples, rockets, cobwebs, blocks and food run out...
   restock-distance: 8      # ...and get refilled when they come back near you (not in a fight)
@@ -359,6 +370,18 @@ survival:
     wraith: {food: 16, gapple: 4, pearl: 8, rocket: 32}
     assassin: {food: 16, gapple: 4, pearl: 8, web: 16, block: 16}
     worker: {food: 32, pearl: 4, block: 64, tools: 3}
+
+# Commanders (and Realm Guard Captains) fight like real PvP players.
+commander-ai:
+  enabled: true
+  totems: 2              # Totems of Undying per life
+  heal-potions: 6        # splash Instant Health II when below half health
+  potions: true          # drink Speed II + Strength II when a fight starts, Fire Resistance when burning
+  web-combo: true        # cobweb your feet, then the mace
+  pearl-chase: true      # you pearl away: they pearl after you
+  pearl-escape: true     # almost dead and out of totems: pearl away to heal
+  leap-power: 1.1        # wind charge leap height (1.1 = about 6 blocks)
+  max-smash-bonus: 16    # most extra mace damage from falling
 
 # Realm Guards: NULL soldiers that patrol a kingdom/empire/region/city from the Realms map (/realmguard <realm> <count>).
 # They kill people of realms at war with theirs (/realm war <a> <b>), hostile mobs, and anyone who hits them.

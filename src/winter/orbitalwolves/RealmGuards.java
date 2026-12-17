@@ -407,6 +407,16 @@ final class RealmGuards implements Listener, CommandExecutor, TabCompleter {
         return false;
     }
 
+    /** Two players in the same realm, or in allied realms. */
+    boolean friendly(String a, String b) {
+        if (a.equalsIgnoreCase(b)) return true;
+        for (Area x : areas.values()) {
+            if (!belongs(x.r, a)) continue;
+            for (Area y : areas.values()) if (belongs(y.r, b) && (x == y || ally(x.r, y.r))) return true;
+        }
+        return false;
+    }
+
     /** Guards of two realms at war with each other. */
     boolean atWar(NullRod.Pair a, NullRod.Pair b) {
         if (a.realm == null || b.realm == null || a.realm.equals(b.realm)) return false;
