@@ -53,7 +53,11 @@ final class PearlTrap implements Listener, CommandExecutor, TabCompleter {
                 c.getDouble("pearl-trap.x", 990.5), c.getDouble("pearl-trap.y", -61.0), c.getDouble("pearl-trap.z", -1448.5));
         // Keep the trap's chunk loaded so the pearls and the redstone always work.
         if (spot != null) w.addPluginChunkTicket(spot.getBlockX() >> 4, spot.getBlockZ() >> 4, plugin);
+        if (afterLoad != null) afterLoad.run();
     }
+
+    /** Runs after tickets are reset, so other chunk loaders (ChunkLoader) can add theirs back. */
+    Runnable afterLoad;
 
     /** Armed = upward bubble column (soul sand) right under where the pearls float. */
     boolean armed() {

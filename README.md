@@ -14,6 +14,7 @@ Add-on for [OrbitalPlus](https://github.com/grigorehunduu-droid/OrbitalPlus).
   Black Hole Rod, Freeze Ray, Mirror Rod, Storm Rod, Trapdoor Rod, Chicken Curse, Ghost Cloak, Yeet Stick,
   Item Magnet, Homing Swarm, Null Swarm Bomb, Swap Rod.
 - **Fill dispensers** (`/filldispensers [status|stop]`): puts a water bucket in every dispenser in every world (skips ones that already have one).
+- **Chunk loader** (`/chunkload add <name> [radius]`, `remove [name]`, `list`): keeps an area like an iron farm loaded and running forever, even with nobody online.
 
 Permissions (op by default): `orbitalwolves.nullrod`, `orbitalwolves.trap`, `orbitalwolves.weapons`.
 Everything is tunable in `config.yml`. Requires **OrbitalPlus**.

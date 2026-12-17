@@ -22,6 +22,11 @@ commands:
     description: Put a water bucket in every dispenser in every world (status, stop)
     usage: /filldispensers [status|stop]
     permission: orbitalwolves.weapons
+  chunkload:
+    description: Keep an area (like an iron farm) loaded forever
+    usage: /chunkload add <name> [radius] | remove [name] | list
+    aliases: [cload]
+    permission: orbitalwolves.weapons
 permissions:
   orbitalwolves.weapons:
     default: op
