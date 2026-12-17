@@ -384,6 +384,9 @@ final class Legs {
         return false;
     }
 
+    /** Told about every pillar/bridge block a Null puts down (Workers use it to take them away after a build). */
+    java.util.function.BiConsumer<NullRod.Pair, Block> placed;
+
     /** Put a block (from their inventory) at a spot. */
     boolean place(NullRod.Pair p, Block at) {
         W s = w(p);
@@ -393,6 +396,7 @@ final class Legs {
             if (rod.survival != null && !rod.survival.take(p, "block")) return false;
             Material m = at.getWorld().getEnvironment() == World.Environment.NETHER ? Material.NETHERRACK : Material.COBBLESTONE;
             at.setType(m);
+            if (placed != null) placed.accept(p, at);
             p.body.swingMainHand();
             at.getWorld().playSound(at.getLocation(), org.bukkit.Sound.BLOCK_STONE_PLACE, 1f, 0.8f);
             s.placeTick = now();

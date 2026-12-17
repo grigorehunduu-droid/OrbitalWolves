@@ -69,7 +69,7 @@ final class SquadAI implements Listener {
     enum Role { SWORD, SHIELD, ARCHER, MEDIC, COMMANDER }
     enum Order { FOLLOW, STAY, GUARD }
 
-    static final List<String> ORDERS = List.of("follow", "stay", "guard", "attack", "calm");
+    static final List<String> ORDERS = List.of("follow", "stay", "guard", "attack", "calm", "trust", "untrust", "trusted");
 
     static final class S {
         Role role;
@@ -290,6 +290,7 @@ final class SquadAI implements Listener {
             LivingEntity g = rod.supremeAI.generalTarget(p.owner);                       // the general's target
             if (valid(p, g, 48)) t = g;
             if (t == null) t = callForHelp(p);                                          // a packmate's fight
+            if (t == null) t = postIntruder(p, a);                                      // a stranger at your guard post
             if (t == null && a.order == Order.GUARD && owner != null && owner.getWorld().equals(p.body.getWorld())) {
                 double best = 12 * 12;                                                  // guard: hostile mobs near you
                 for (Entity e : owner.getNearbyEntities(12, 6, 12))
@@ -451,6 +452,15 @@ final class SquadAI implements Listener {
             if (p.body.getHealth() > max * 0.7 || now > s.retreatUntil) s.retreating = false;
             else {
                 p.manual = true;
+                NullRod.Pair medic = null;
+                double md = 24 * 24;
+                for (var en : all.entrySet()) {
+                    NullRod.Pair o = en.getKey();
+                    if (en.getValue().role != Role.MEDIC || !o.owner.equals(p.owner) || !o.body.getWorld().equals(me.getWorld())) continue;
+                    double dd = o.body.getLocation().distanceSquared(me);
+                    if (dd < md) { md = dd; medic = o; }
+                }
+                if (medic != null && medic.body.getLocation().distanceSquared(tl) > 36) { walk(p, s, medic.body.getLocation(), dir, 0.4); return; } // run to the medic
                 Vector away = me.toVector().subtract(tl.toVector()).setY(0);
                 if (away.lengthSquared() < 0.01) away = dir.clone().multiply(-1);
                 walk(p, s, tl.clone().add(away.normalize().multiply(9)), dir, 0.4);
@@ -533,6 +543,10 @@ final class SquadAI implements Listener {
             else {
                 if (--s.strafeT <= 0) { s.strafeDir = -s.strafeDir; s.strafeT = 20 + R().nextInt(30); }
                 ang = s.idx * (Math.PI * 2 / Math.max(1, cfg().getInt("max-close", 6))) + ticks * 0.025 * s.strafeDir;
+                if (cfg().getBoolean("flank", true) && s.idx % 3 != 0) { // most go round the back, where the enemy can't see them
+                    Vector look = tl.getDirection().setY(0);
+                    if (look.lengthSquared() > 0.01) ang = Math.atan2(-look.getZ(), -look.getX()) + ((s.idx % 5) - 2) * 0.45 + Math.sin(ticks * 0.03 + s.idx) * 0.25;
+                }
             }
             Vector slot = tl.toVector().add(new Vector(Math.cos(ang), 0, Math.sin(ang)).multiply(ringR));
             Vector want = slot.subtract(me.toVector()).setY(0);
@@ -608,15 +622,34 @@ final class SquadAI implements Listener {
         return false;
     }
 
-    private void hit(NullRod.Pair p, LivingEntity t) {
-        if (rod.tactics != null) rod.tactics.axeBreak(p, t); // shield up: axe it down first
+    /** Terrain: a hit near lava / a big drop / deep water pushes the enemy that way. */
+    private Vector hazardPush(LivingEntity t) {
+        if (!cfg().getBoolean("use-terrain", true)) return null;
+        Block feet = t.getLocation().getBlock();
+        Vector best = null;
+        for (int dx = -3; dx <= 3; dx++) for (int dz = -3; dz <= 3; dz++) {
+            if (dx == 0 && dz == 0) continue;
+            Block b = feet.getRelative(dx, 0, dz), below = b.getRelative(0, -1, 0);
+            boolean lava = b.getType() == Material.LAVA || below.getType() == Material.LAVA;
+            boolean drop = b.isPassable() && below.isPassable() && below.getRelative(0, -1, 0).isPassable() && below.getRelative(0, -2, 0).isPassable()
+                    && below.getRelative(0, -3, 0).isPassable();
+            if (!lava && !drop) continue;
+            Vector v = new Vector(dx, 0, dz);
+            if (best == null || v.lengthSquared() < best.lengthSquared()) best = v;
+        }
+        return best == null ? null : best.normalize();
+    }
+
+    private void hit(NullRod.Pair p, LivingEntity t) {        if (rod.tactics != null) rod.tactics.axeBreak(p, t); // shield up: axe it down first
         double dmg = (p.damage >= 0 ? p.damage : rod.cfg().getDouble("damage", 17.0)) * cfg().getDouble("crit-multiplier", 1.0) * Survival.handFactor(p)
                 * (p.body.hasPotionEffect(org.bukkit.potion.PotionEffectType.STRENGTH) ? 1.2 : 1.0);
         p.body.swingMainHand();
         t.damage(dmg, DamageSource.builder(DamageType.MOB_ATTACK).withCausingEntity(p.body).withDirectEntity(p.body).build());
         t.setFireTicks(Math.max(t.getFireTicks(), 160));
         Vector kb = t.getLocation().toVector().subtract(p.body.getLocation().toVector()).setY(0);
-        if (kb.lengthSquared() > 0.001) t.setVelocity(t.getVelocity().add(kb.normalize().multiply(0.45).setY(0.3)));
+        Vector haz = hazardPush(t);
+        if (haz != null) t.setVelocity(t.getVelocity().add(haz.multiply(0.75).setY(0.32))); // into the lava / off the edge
+        else if (kb.lengthSquared() > 0.001) t.setVelocity(t.getVelocity().add(kb.normalize().multiply(0.45).setY(0.3)));
         World w = t.getWorld();
         w.spawnParticle(Particle.CRIT, t.getLocation().add(0, 1, 0), 12, 0.3, 0.5, 0.3, 0.3);
         w.playSound(t.getLocation(), Sound.ENTITY_PLAYER_ATTACK_CRIT, 0.8f, 1f);
@@ -1030,6 +1063,17 @@ final class SquadAI implements Listener {
     /** /nullrod follow | stay | guard | attack <player> | calm  (both your Nulls and your Royal Guards). */
     void order(Player o, String[] a) {
         String sub = a[0].toLowerCase();
+        if (sub.equals("trust") || sub.equals("untrust") || sub.equals("trusted")) {
+            List<String> list = new ArrayList<>(cfg().getStringList("trusted." + o.getUniqueId()));
+            if (sub.equals("trusted")) { o.sendMessage("§5Trusted at your guard posts: §f" + (list.isEmpty() ? "nobody yet" : String.join(", ", list))); return; }
+            if (a.length < 2) { o.sendMessage("§cUse: /nullrod " + sub + " <player>"); return; }
+            list.removeIf(x -> x.equalsIgnoreCase(a[1]));
+            if (sub.equals("trust")) list.add(a[1]);
+            cfg().set("trusted." + o.getUniqueId(), list);
+            plugin.saveConfig();
+            o.sendMessage(sub.equals("trust") ? "§5Your guard posts let §f" + a[1] + "§5 in now." : "§5Your guard posts attack §f" + a[1] + "§5 again.");
+            return;
+        }
         for (boolean royal : new boolean[]{false, true}) {
             Army ar = armies.computeIfAbsent(o.getUniqueId() + (royal ? ":r" : ":n"), x -> new Army());
             switch (sub) {
@@ -1059,8 +1103,82 @@ final class SquadAI implements Listener {
         }
     }
 
-    // ---------------------------------------------------------------- Commander death, Workers fighting back
+    // ---------------------------------------------------------------- ranks: Nulls that win fights level up
 
+    private static final String[] RANK = {"", "Veteran", "Elite", "Champion"};
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onKillRank(EntityDeathEvent e) {
+        if (!cfg().getBoolean("ranks.enabled", true)) return;
+        if (!(e.getEntity().getLastDamageCause() instanceof EntityDamageByEntityEvent by)) return;
+        Entity src = by.getDamager() instanceof Projectile pr && pr.getShooter() instanceof Entity sh ? sh : by.getDamager();
+        NullRod.Pair p = rod.pairOfBody(src.getUniqueId());
+        if (p == null) { NullRod.Pair b = rod.pairOfBrain(src.getUniqueId()); p = b; }
+        if (p == null || p.worker || !p.body.isValid()) return;
+        p.kills += e.getEntity() instanceof Player ? 3 : 1; // a player counts as 3
+        int[] need = {0, cfg().getInt("ranks.veteran", 3), cfg().getInt("ranks.elite", 10), cfg().getInt("ranks.champion", 25)};
+        int r = 0;
+        for (int i = 1; i < need.length; i++) if (p.kills >= need[i]) r = i;
+        if (r <= p.rank) return;
+        p.rank = r;
+        var maxHp = p.body.getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH);
+        if (maxHp != null) {
+            double base = maxHp.getBaseValue() / (1 + 0.25 * (r - 1));
+            maxHp.setBaseValue(base * (1 + 0.25 * r));
+            p.body.setHealth(Math.min(maxHp.getValue(), p.body.getHealth() + 10));
+        }
+        double dmg = p.damage >= 0 ? p.damage : plugin.getConfig().getDouble("null-rod.damage", 17.0);
+        p.damage = dmg + cfg().getDouble("ranks.damage-per-rank", 2.0);
+        try {
+            Component name = p.body.customName();
+            String plain = name == null ? "" : net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(name);
+            if (cfg().getBoolean("ranks.show-in-name", true) && !plain.isEmpty() && !p.wraith && !p.assassin)
+                p.body.customName(Component.text("[" + RANK[r] + "] ", r == 3 ? NamedTextColor.GOLD : r == 2 ? NamedTextColor.LIGHT_PURPLE : NamedTextColor.GRAY)
+                        .append(name == null ? Component.empty() : name));
+        } catch (Throwable ignored) { }
+        Location l = p.body.getLocation().add(0, 2.2, 0);
+        l.getWorld().spawnParticle(Particle.TOTEM_OF_UNDYING, l, 30, 0.3, 0.3, 0.3, 0.2);
+        l.getWorld().playSound(l, Sound.ENTITY_PLAYER_LEVELUP, 1f, 0.8f);
+        Player o = Bukkit.getPlayer(p.owner);
+        if (o != null) o.sendActionBar(Component.text("A Null became " + RANK[r] + "! (" + p.kills + " kills)", NamedTextColor.GOLD));
+    }
+
+    // ---------------------------------------------------------------- guard posts: Nulls on STAY attack strangers
+
+    private final Map<UUID, Long> postWarn = new HashMap<>();
+
+    boolean trusted(UUID owner, Player pl) {
+        if (pl.getUniqueId().equals(owner)) return true;
+        for (String n : cfg().getStringList("trusted." + owner)) if (n.equalsIgnoreCase(pl.getName())) return true;
+        return false;
+    }
+
+    private LivingEntity postIntruder(NullRod.Pair p, Army a) {
+        if (a.order != Order.STAY || a.post == null || !cfg().getBoolean("post.attack-strangers", true)) return null;
+        if (!a.post.getWorld().equals(p.body.getWorld())) return null;
+        double r = cfg().getDouble("post.radius", 16);
+        LivingEntity best = null;
+        double bd = r * r;
+        for (Player pl : a.post.getWorld().getPlayers()) {
+            if (trusted(p.owner, pl) || !valid(p, pl, 0)) continue;
+            double d = pl.getLocation().distanceSquared(a.post);
+            if (d < bd) { bd = d; best = pl; }
+        }
+        if (best == null && cfg().getBoolean("post.attack-monsters", true))
+            for (Entity e : a.post.getWorld().getNearbyEntities(a.post, r, 8, r))
+                if (e instanceof Enemy && valid(p, e, 0)) { double d = e.getLocation().distanceSquared(a.post); if (d < bd) { bd = d; best = (LivingEntity) e; } }
+        if (best instanceof Player pl) {
+            long now = System.currentTimeMillis();
+            Player o = Bukkit.getPlayer(p.owner);
+            if (o != null && now > postWarn.getOrDefault(pl.getUniqueId(), 0L)) {
+                postWarn.put(pl.getUniqueId(), now + 30_000);
+                o.sendMessage("§5[Post] §f" + pl.getName() + " §7came to your guard post - your Nulls attack. §8(/nullrod trust " + pl.getName() + " to let them in)");
+            }
+        }
+        return best;
+    }
+
+    // ---------------------------------------------------------------- Commander death, Workers fighting back
     @EventHandler
     public void onSoldierDeath(EntityDeathEvent e) {
         NullRod.Pair p = rod.pairOfBody(e.getEntity().getUniqueId());

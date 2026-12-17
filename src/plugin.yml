@@ -3,7 +3,7 @@ version: 1.0.0
 main: winter.orbitalwolves.OrbitalWolves
 api-version: '26.2'
 depend: [OrbitalPlus]
-softdepend: [voicechat]
+softdepend: [voicechat, squaremap]
 description: Gives OrbitalPlus wolves armor, invisibility, strength and speed.
 commands:
   ptrap:

@@ -89,6 +89,12 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         var cl = getCommand("chunkload");
         if (cl != null) { cl.setExecutor(loader); cl.setTabCompleter(loader); }
         workers = new Workers(this, nullRod, loader::addAll);
+        nullRod.workers = workers;
+        if (getServer().getPluginManager().getPlugin("squaremap") != null) {
+            try { // loaded by name, so the plugin still works without squaremap
+                map = Class.forName("winter.orbitalwolves.MapMarkers").getDeclaredConstructor(OrbitalWolves.class, NullRod.class).newInstance(this, nullRod);
+            } catch (Throwable t) { getLogger().warning("Map icons are off: " + t); }
+        }
         var wk = getCommand("worker");
         if (wk != null) { wk.setExecutor(workers); wk.setTabCompleter(workers); }
         var sc = getCommand("scommander");
@@ -195,6 +201,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
     }
 
     private Workers workers;
+    private Object map;
 
     private NullRod nullRod;
     private SecretWeapons weapons;
@@ -203,6 +210,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
     public void onDisable() {
         if (weapons != null) weapons.cleanup();
         if (workers != null) workers.cleanup();
+        if (map != null) try { map.getClass().getDeclaredMethod("shutdown").invoke(map); } catch (Throwable ignored) { }
         if (nullRod != null) { if (nullRod.guards != null) nullRod.guards.shutdown(); nullRod.legs.cleanupWater(); if (nullRod.tactics != null) nullRod.tactics.clearWebs(true); if (nullRod.voice != null) nullRod.voice.shutdown(); nullRod.supremeAI.cleanup(); nullRod.dismiss(null); }
     }
 

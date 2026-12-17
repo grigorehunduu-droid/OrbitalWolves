@@ -182,8 +182,10 @@ final class Tactics implements Listener {
             for (NullRod.Pair p : rod.pairs()) if (p.owner.equals(victim.getUniqueId()) && !p.worker && p.realm == null) { owner = p.owner; break; }
         }
         if (owner == null || owner.equals(attacker.getUniqueId())) return;
-        grudges.computeIfAbsent(owner, k -> new HashMap<>()).put(attacker.getUniqueId(), System.currentTimeMillis() + cfg().getInt("remember-seconds", 60) * 1000L);
+        grudges.computeIfAbsent(owner, k -> new HashMap<>()).put(attacker.getUniqueId(), System.currentTimeMillis() + cfg().getInt("remember-seconds", 600) * 1000L);
     }
+
+    private final Map<UUID, Long> grudgeWarned = new HashMap<>();
 
     /** Idle Nulls that see someone who hurt them or their owner lately go after them again. */
     private void grudgeTick() {
@@ -191,7 +193,18 @@ final class Tactics implements Listener {
         long now = System.currentTimeMillis();
         grudges.values().forEach(m -> m.values().removeIf(u -> u < now));
         grudges.values().removeIf(Map::isEmpty);
-        for (NullRod.Pair p : rod.pairs()) {
+        if (cfg().getBoolean("grudge-warning", true)) for (var en : grudges.entrySet()) { // tell the owner when an enemy comes close
+            Player o = Bukkit.getPlayer(en.getKey());
+            if (o == null) continue;
+            for (UUID id : en.getValue().keySet()) {
+                Player pl = Bukkit.getPlayer(id);
+                if (pl == null || !pl.getWorld().equals(o.getWorld()) || pl.getLocation().distanceSquared(o.getLocation()) > 48 * 48) continue;
+                String k = en.getKey() + ":" + id;
+                if (now < grudgeWarned.getOrDefault(UUID.nameUUIDFromBytes(k.getBytes()), 0L)) continue;
+                grudgeWarned.put(UUID.nameUUIDFromBytes(k.getBytes()), now + 120_000);
+                o.sendMessage("§5[Nulls] §f" + pl.getName() + " §7(who attacked you) is close - " + Math.round(pl.getLocation().distance(o.getLocation())) + " blocks away.");
+            }
+        }        for (NullRod.Pair p : rod.pairs()) {
             if (p.worker || p.realm != null || p.brain.getTarget() != null) continue;
             Map<UUID, Long> g = grudges.get(p.owner);
             if (g == null) continue;
@@ -271,8 +284,59 @@ final class Tactics implements Listener {
         }
     }
 
-    // ---------------------------------------------------------------- cobwebs
+    // ---------------------------------------------------------------- dodging arrows and explosions
 
+    /** An arrow / trident / fireball flies at a bot: sometimes it jumps sideways out of the way. */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onShot(org.bukkit.event.entity.ProjectileLaunchEvent e) {
+        double chance = cfg().getDouble("arrow-dodge-chance", 0.35);
+        if (chance <= 0 || !plugin.getConfig().getBoolean("survival.physics", true)) return;
+        org.bukkit.entity.Projectile pr = e.getEntity();
+        Entity shooter = pr.getShooter() instanceof Entity s ? s : null;
+        Bukkit.getScheduler().runTask(plugin, () -> { // velocity is set after the event
+            if (!pr.isValid()) return;
+            Vector v = pr.getVelocity();
+            if (v.lengthSquared() < 0.04) return;
+            Vector dir = v.clone().normalize();
+            int tick = Bukkit.getCurrentTick();
+            for (Entity n : pr.getNearbyEntities(40, 20, 40)) {
+                NullRod.Pair p = rod.pairOfBody(n.getUniqueId());
+                if (p == null || p.worker || (shooter != null && rod.isFriendly(p.owner, shooter)) || !p.body.isOnGround()) continue;
+                Vector to = p.body.getLocation().add(0, 1, 0).toVector().subtract(pr.getLocation().toVector());
+                double along = to.dot(dir);
+                if (along < 2 || to.clone().subtract(dir.clone().multiply(along)).lengthSquared() > 1.5 * 1.5) continue; // not coming at this one
+                if (dodgeReady.getOrDefault(p.body.getUniqueId(), 0) > tick || R().nextDouble() > chance) continue;
+                dodgeReady.put(p.body.getUniqueId(), tick + 30);
+                Vector side = new Vector(-dir.getZ(), 0, dir.getX());
+                if (side.lengthSquared() < 1e-4) continue;
+                side.normalize().multiply(R().nextBoolean() ? 0.55 : -0.55);
+                long delay = Math.max(0, Math.min(10, (long) (along / Math.max(0.5, v.length())) - 4));
+                Bukkit.getScheduler().runTaskLater(plugin, () -> { if (p.body.isValid()) rod.legs.vel(p, side.clone().setY(0.2)); }, delay);
+            }
+        });
+    }
+
+    /** TNT about to blow / a creeper hissing: bots close by jump away. */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPrime(org.bukkit.event.entity.ExplosionPrimeEvent e) { flee(e.getEntity().getLocation(), 7); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onSpawnTnt(org.bukkit.event.entity.EntitySpawnEvent e) {
+        if (e.getEntity() instanceof org.bukkit.entity.TNTPrimed) flee(e.getLocation(), 7);
+    }
+
+    private void flee(Location at, double r) {
+        if (!cfg().getBoolean("dodge-explosions", true) || !plugin.getConfig().getBoolean("survival.physics", true)) return;
+        for (Entity n : at.getWorld().getNearbyEntities(at, r, r, r)) {
+            NullRod.Pair p = rod.pairOfBody(n.getUniqueId());
+            if (p == null) continue;
+            Vector away = p.body.getLocation().toVector().subtract(at.toVector()).setY(0);
+            if (away.lengthSquared() < 0.01) away = new Vector(R().nextDouble() - 0.5, 0, R().nextDouble() - 0.5);
+            rod.legs.vel(p, away.normalize().multiply(0.9).setY(0.45));
+        }
+    }
+
+    // ---------------------------------------------------------------- cobwebs
     static boolean inWeb(LivingEntity t) {
         Block b = t.getLocation().getBlock();
         return b.getType() == Material.COBWEB || b.getRelative(0, 1, 0).getType() == Material.COBWEB;

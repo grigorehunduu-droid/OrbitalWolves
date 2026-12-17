@@ -89,6 +89,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         boolean wraith = false;    // an invisible Wraith (pack of 12, PvP AI)
         boolean assassin = false;  // a Null Assassin (pack of 35, sword PvP AI)
         double damage = -1;        // -1 = use config damage
+        int kills, rank;           // kills -> rank (Veteran / Elite / Champion): more health + damage
         long expireAt = 0;         // 0 = stays until killed
         long defendUntil = 0;      // a Worker fighting back (its job waits)
         UUID defendTarget;
@@ -107,6 +108,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     RealmGuards guards;
     Tactics tactics;
     Voice voice; // the talking Commander (null without Simple Voice Chat)
+    Workers workers;
     private final NamespacedKey totemKey;
     private int ticks;
     private final Map<UUID, Pair> byBrain = new HashMap<>();
@@ -137,6 +139,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     private boolean physics() { return plugin.getConfig().getBoolean("survival.physics", true); }
 
     Pair pairOfBody(UUID id) { return byBody.get(id); }
+    Pair pairOfBrain(UUID id) { return byBrain.get(id); }
 
     List<Pair> allWorkers() {
         List<Pair> out = new ArrayList<>();
@@ -165,7 +168,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     }
 
     /** A Worker Null: black, 10-digit name, netherite pickaxe (Efficiency V, Fortune III), no armor, never fights. */
-    Pair spawnWorker(Player owner, Location l) {
+    Pair spawnWorker(org.bukkit.OfflinePlayer owner, Location l) {
         String name = randomName();
         String tex = cfg().getString("skin-texture", "block/black_concrete");
         var profile = ResolvableProfile.resolvableProfile().name(name).uuid(UUID.randomUUID());

@@ -1,6 +1,7 @@
 package winter.orbitalwolves;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayDeque;
 import org.bukkit.block.structure.Mirror;
 import org.bukkit.block.structure.StructureRotation;
@@ -97,6 +98,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         long[] order;
         int phase, ord, inFlight, skipped, placed;   // phase 0 = clear (top-down), 1 = place (bottom-up)
         final ArrayDeque<Integer> bq = new ArrayDeque<>();
+        final List<Integer> pool = new ArrayList<>(); // next spots, handed to the nearest worker
         final List<Integer> waiting = new ArrayList<>();
         final Map<Material, Integer> missing = new LinkedHashMap<>();
         boolean needMats;
@@ -119,6 +121,13 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         int c0x, c0z, ring, ringPos, dx, dz, maxRing = -1; // maxRing -1 = no limit
         int lx, ly, lz;
         long chunksSearched;
+        // where a build came from (so it can be picked up again after a restart)
+        File src;
+        String srcName;
+        StructureRotation rot = StructureRotation.NONE;
+        Mirror mir = Mirror.NONE;
+        Map<String, Schematics.RegionOverride> ov;
+        boolean pausedByOwner;
 
         Job(UUID owner, Kind kind, World w, int x1, int y1, int z1, int x2, int y2, int z2, int edge, Location center, int radius) {
             this.owner = owner; this.kind = kind; this.world = w;
@@ -149,7 +158,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         Block target;
         Item item;
         int breakT = -1;
-        int entry = -1, phase;
+        int entry = -1, phase, entryAge;
         org.bukkit.entity.LivingEntity prey;
         int chase;
         // walking: a path of block cells (feet positions) and where it leads
@@ -180,6 +189,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         Schematics.Plan plan;
         int ox, oy, oz, age;
         boolean litematica;
+        File src;
     }
 
     private static final Set<Material> NEVER = EnumSet.noneOf(Material.class);
@@ -231,6 +241,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         this.pearlKey = new NamespacedKey(plugin, "worker_pearl");
         Bukkit.getPluginManager().registerEvents(this, plugin);
         Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 1L, 1L);
+        rod.legs.placed = this::notePlaced;
+        Bukkit.getScheduler().runTaskLater(plugin, this::restoreState, 100L); // after the worlds are up
     }
 
     private ConfigurationSection c() {
@@ -299,6 +311,12 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 .getOrDefault(sizeKey, PersistentDataType.STRING, "small"), 2));
         if (n <= 0) { p.sendActionBar(Component.text("You already have the max Worker Nulls.", NamedTextColor.RED)); return; }
         cooldown.put(me, now + c().getInt("cooldown-seconds", 10) * 1000L);
+        callWorkers(p, n);
+    }
+
+    /** n Worker Nulls drop in (as ender pearls) where the player looks. */
+    private void callWorkers(Player p, int n) {
+        UUID me = p.getUniqueId();
         Block tb = p.getTargetBlockExact(100, FluidCollisionMode.NEVER);
         Location center = tb != null ? tb.getLocation().add(0.5, 1, 0.5) : p.getLocation();
         World w = center.getWorld();
@@ -383,6 +401,10 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     private void tick() {
         ticks++;
         searches = 0;
+        cleaningTick();
+        if (ticks % 1200 == 0 || (stateDirty && ticks % 100 == 0)) saveState();
+        if (ticks % 40 == 0) bars();
+        if (ticks % 200 == 0) lagCheck();
         if (ticks % 20 == 0) keepWorkerChunks(ticks % 200 == 0); // every 10 s re-add, in case the pearl trap reset tickets
         Map<UUID, List<NullRod.Pair>> byOwner = new HashMap<>();
         for (NullRod.Pair p : rod.allWorkers()) byOwner.computeIfAbsent(p.owner, k -> new ArrayList<>()).add(p);
@@ -407,13 +429,15 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         for (Job j : new ArrayList<>(jobs.values())) {
             j.age++;
             List<NullRod.Pair> crew = byOwner.get(j.owner);
-            if (c().getBoolean("debug-log", true) && j.age % 600 == 1) debugJob(j, crew);
+            if (c().getBoolean("debug-log", false) && j.age % 600 == 1) debugJob(j, crew);
             if (crew == null || crew.isEmpty()) {
                 if (++j.idle > 20 * 60 * 5) stopJob(j.owner, "Job stopped: you have no Worker Nulls left.");
                 continue;
             }
             j.idle = 0;
             if (j.age % 100 == 0) { for (long k : j.chunks) j.world.addPluginChunkTicket((int) (k >> 32), (int) k, plugin); }
+            if (j.pausedByOwner) { j.paused = true; continue; }
+            if (j.age % 600 == 300) chestWarn(j);
             if (j.paused && j.kind == Kind.BUILD && free(j.owner)) { j.pending.clear(); j.paused = false; }
             if (j.paused && j.age % 100 == 0) {
                 List<ItemStack> left = deposit(j.owner, new ArrayList<>(j.pending), j.kind != Kind.BUILD);
@@ -433,15 +457,17 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             if (j.kind == Kind.BUILD) {
                 if (j.needMats && j.age % 100 == 0) needMatsTick(j);
                 if (j.needMats && j.gathering && j.gq.size() < 128) gatherSearch(j);
-                if (!j.needMats && j.phase == 1 && j.ord >= j.order.length && j.bq.isEmpty() && j.inFlight == 0) {
+                if (!j.needMats && j.phase == 1 && j.ord >= j.order.length && j.bq.isEmpty() && j.pool.isEmpty() && j.inFlight == 0) {
                     if (!j.waiting.isEmpty()) {
                         j.needMats = true;
                         j.lastNote = null;
                         tell(j.owner, missingText(j));
                         needMatsTick(j);
                     }
-                    else stopJob(j.owner, "Build done! " + j.plan.name + ": placed " + j.placed + " blocks"
-                            + (j.skipped > 0 ? ", " + j.skipped + " spots blocked by bedrock/unbreakable blocks" : "") + ".");
+                    else { int sc = clearScaffold(j.owner, j);
+                        if (rod.voice != null) rod.voice.notice(j.owner, "build-done", "Master, the workers finished " + (j.srcName != null ? j.srcName : j.plan.name) + "."); stopJob(j.owner, "Build done! " + j.plan.name + ": placed " + j.placed + " blocks"
+                            + (sc > 0 ? ", taking away " + sc + " cobblestone they put down to reach spots" : "")
+                            + (j.skipped > 0 ? ", " + j.skipped + " spots blocked by bedrock/unbreakable blocks" : "") + "."); }
                 }
             }
             // whole job done?
@@ -452,6 +478,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                     if (j.kind == Kind.FARM) {
                         if (++j.loopWait > 200) { j.loopWait = 0; j.reset(); j.queued.clear(); }
                     } else {
+                        if (rod.voice != null) rod.voice.notice(j.owner, "job-done", "Master, the workers are done. " + j.broken + " blocks.");
                         stopJob(j.owner, "Job done! " + j.kind.name().toLowerCase(Locale.ROOT) + ": " + j.broken + " blocks.");
                     }
                 }
@@ -1367,7 +1394,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         return !b.getBlockData().equals(d);
     }
 
-    private int nextBuild(Job j) {
+    /** The next spot in build order that still needs work (or -1 for now). */
+    private int nextInOrder(Job j) {
         while (!j.bq.isEmpty()) {
             int e = j.bq.poll();
             if (needs(j, e, j.phase)) return e;
@@ -1375,7 +1403,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         int budget = c().getInt("scan-per-tick", 6000);
         while (budget-- > 0) {
             if (j.ord >= j.order.length) {
-                if (j.phase == 0 && j.inFlight == 0) { j.phase = 1; j.ord = 0; continue; }
+                if (j.phase == 0 && j.inFlight == 0 && j.pool.isEmpty()) { j.phase = 1; j.ord = 0; continue; }
                 return -1;
             }
             int e = (int) (j.phase == 0 ? j.order[j.order.length - 1 - j.ord] : j.order[j.ord]);
@@ -1387,10 +1415,43 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         return -1;
     }
 
+    /**
+     * Nearest work first: a small pool of the next spots in build order is kept, and each worker takes the one
+     * closest to where it stands (so 100 workers don't all walk across the whole build).
+     */
+    private int nextBuild(Job j, NullRod.Pair p, int crew) {
+        int want = Math.max(16, crew * Math.max(1, c().getInt("nearest-pool-per-worker", 6)));
+        if (!c().getBoolean("nearest-first", true)) want = 1;
+        int guard = want * 2;
+        while (j.pool.size() < want && guard-- > 0) {
+            int e = nextInOrder(j);
+            if (e < 0) break;
+            j.pool.add(e);
+        }
+        Location l = p.body.getLocation();
+        double lx = l.getX() - j.ox, ly = l.getY() - j.oy, lz = l.getZ() - j.oz;
+        while (!j.pool.isEmpty()) {
+            int best = -1;
+            double bd = Double.MAX_VALUE;
+            for (int k = 0; k < j.pool.size(); k++) {
+                int e = j.pool.get(k);
+                double dx = j.plan.x[e] - lx, dy = (j.plan.y[e] - ly) * 1.5, dz = j.plan.z[e] - lz; // other floors count a bit more
+                double d = dx * dx + dy * dy + dz * dz;
+                if (d < bd) { bd = d; best = k; }
+            }
+            int e = j.pool.get(best);
+            j.pool.set(best, j.pool.get(j.pool.size() - 1));
+            j.pool.remove(j.pool.size() - 1);
+            if (needs(j, e, j.phase)) return e;
+        }
+        return -1;
+    }
+
     private void build(NullRod.Pair p, WS s, Job j, Player o, int i, int n) {
         if (s.entry < 0) {
             s.breakT = -1;
-            s.entry = nextBuild(j);
+            s.entry = nextBuild(j, p, n);
+            s.entryAge = 0;
             if (s.entry < 0) { if (j.phase == 1 && j.ord >= j.order.length) follow(p, o, i, n); return; }
             j.inFlight++;
             s.phase = j.phase;
@@ -1402,6 +1463,13 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         double far = c().getDouble("build-reach", 8);
         boolean near = p.body.getEyeLocation().distanceSquared(b.getLocation().add(0.5, 0.5, 0.5)) <= far * far;
         if (near) { if (s.path != null) { s.path = null; if (physics()) rod.legs.brake(p); } }
+        else if (++s.entryAge > c().getInt("unstuck-seconds", 10) * 20) { // walking 10 s and still not there: hop next to it
+            s.entryAge = 0;
+            Location to = findStand(j.world, b.getLocation().add(0.5, 0.5, 0.5), b, null, 0, 5);
+            if (to == null) to = Legs.safeSpot(b.getLocation().add(0.5, 1, 0.5), 6);
+            if (to != null) { pearlTo(p, to, b.getLocation().add(0.5, 0.5, 0.5).toVector()); s.path = null; s.fails = 0; s.giveUp = false; }
+            return;
+        }
         else if (!go(p, s, b, null, 0, null, true, walk())) {
             if (!s.giveUp) return;
             s.giveUp = false; s.fails = 0; s.path = null; // no way to get there: do it from where it stands, don't stay stuck
@@ -1915,7 +1983,8 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             Bukkit.getScheduler().runTask(plugin, () -> {
                 try {
                     Schematics.Raw raw = Schematics.parse(f.getName(), root);
-                    if (raw.blocks() > c().getLong("max-build-blocks", 3_000_000)) { p.sendMessage("§cThat build is too big."); return; }
+                    long cap = c().getLong("max-build-blocks", 0); // 0 = no limit
+                    if (cap > 0 && raw.blocks() > cap) { p.sendMessage("§cThat build is too big (more than " + cap + " blocks)."); return; }
                     if (p.isOnline()) then.accept(raw);
                 } catch (Exception ex) { p.sendMessage("§cCan't read " + f.getName() + ": " + ex.getMessage()); }
             });
@@ -2015,6 +2084,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 Map<String, Schematics.RegionOverride> ov1 = raw.regions.size() == 1 && ov.size() == 1 ? Map.of(raw.regions.get(0).name, ov.values().iterator().next()) : ov;
                 v.ov = ov1;
                 v.litematica = true;
+                v.src = schem;
                 v.ox = org.get(0).getAsInt();
                 v.oy = org.get(1).getAsInt();
                 v.oz = org.get(2).getAsInt();
@@ -2052,6 +2122,35 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 p.sendMessage("§7Add files: upload them on the map website, or put them in plugins/OrbitalWolves/schematics. Build one: §b/worker build <name>§7, or your Litematica ghost: §b/worker build litematica");
             }
             case "litematica" -> litematica(p, a.length > 2 ? a[2].replace('_', ' ') : null);
+            case "copy" -> {
+                if (!p.hasPermission("orbitalwolves.nullrod")) { p.sendMessage("§cOnly the owner can do that."); return; }
+                Location l1 = pos1.get(me), l2 = pos2.get(me);
+                if (l1 == null || l2 == null || !l1.getWorld().equals(l2.getWorld())) {
+                    p.sendMessage("§cFirst mark 2 corners of the building: look at one corner, §b/worker pos1§c, then the opposite corner (higher up), §b/worker pos2§c. Then §b/worker build copy"); return;
+                }
+                World w = l1.getWorld();
+                int x1 = Math.min(l1.getBlockX(), l2.getBlockX()), x2 = Math.max(l1.getBlockX(), l2.getBlockX());
+                int y1 = Math.min(l1.getBlockY(), l2.getBlockY()), y2 = Math.max(l1.getBlockY(), l2.getBlockY());
+                int z1 = Math.min(l1.getBlockZ(), l2.getBlockZ()), z2 = Math.max(l1.getBlockZ(), l2.getBlockZ());
+                Schematics.Raw raw = new Schematics.Raw("copy " + x1 + "," + y1 + "," + z1);
+                Schematics.Region reg = new Schematics.Region("copy", 0, 0, 0);
+                Map<String, Integer> idx = new HashMap<>();
+                List<BlockData> pal = new ArrayList<>();
+                long solid = 0;
+                for (int y = y1; y <= y2; y++) for (int z = z1; z <= z2; z++) for (int x = x1; x <= x2; x++) {
+                    BlockData d = w.getBlockAt(x, y, z).getBlockData();
+                    if (!d.getMaterial().isAir()) solid++;
+                    if (d.getMaterial() == Material.CAVE_AIR || d.getMaterial() == Material.VOID_AIR) d = Material.AIR.createBlockData();
+                    Integer k = idx.get(d.getAsString());
+                    if (k == null) { k = pal.size(); pal.add(d); idx.put(d.getAsString(), k); }
+                    reg.add(x - x1, y - y1, z - z1, k);
+                }
+                if (solid == 0) { p.sendMessage("§cThere are no blocks between your two corners."); return; }
+                reg.pal = pal.toArray(new BlockData[0]);
+                raw.regions.add(reg);
+                p.sendMessage("§bCopied §f" + solid + "§b blocks (" + (x2 - x1 + 1) + " x " + (z2 - z1 + 1) + ", " + (y2 - y1 + 1) + " tall). Walk to where the copy should go and look that way:");
+                previewInFront(p, raw);
+            }
             case "rotate" -> {
                 if (v == null) { p.sendMessage("§cNothing to rotate - load a build first."); return; }
                 int cx = v.ox + (v.plan.minX + v.plan.maxX) / 2, cz = v.oz + (v.plan.minZ + v.plan.maxZ) / 2;
@@ -2113,22 +2212,17 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             case "confirm" -> {
                 if (v == null) { p.sendMessage("§cNothing to build - load a build first: §b/worker build <name>§c or §b/worker build litematica"); return; }
                 if (!v.world.equals(p.getWorld())) { p.sendMessage("§cGo to the world the build is in first."); return; }
-                Schematics.Plan pl = v.plan;
-                Job j = new Job(me, Kind.BUILD, v.world, v.ox + pl.minX, v.oy + pl.minY, v.oz + pl.minZ, v.ox + pl.maxX, v.oy + pl.maxY, v.oz + pl.maxZ, 1, null, 0);
-                j.plan = pl;
-                j.ox = v.ox; j.oy = v.oy; j.oz = v.oz;
-                j.order = new long[pl.n];
-                for (int i = 0; i < pl.n; i++) j.order[i] = ((long) (pl.y[i] + 4096) << 32) | i;
-                java.util.Arrays.sort(j.order);
-                j.total = pl.n;
+                Job j = buildJob(me, v.world, v.plan, v.ox, v.oy, v.oz);
+                j.src = v.src; j.srcName = v.name; j.rot = v.rot; j.mir = v.mir; j.ov = v.ov;
                 previews.remove(me);
                 startJob(p, j);
-                p.sendMessage("§bWorker Nulls: building §f" + pl.name + "§b. First they clear the spot (top-down, loot to your chests), then build bottom-up with blocks from your linked chests.");
+                saveState();
+                p.sendMessage("§bWorker Nulls: building §f" + j.plan.name + "§b. First they clear the spot (top-down, loot to your chests), then build bottom-up with blocks from your linked chests.");
             }
             default -> {
                 File f = findFile(a[1]);
                 if (f == null) { p.sendMessage("§cNo file called " + a[1] + ". See §b/worker build list"); return; }
-                loadThen(p, f, raw -> previewInFront(p, raw));
+                loadThen(p, f, raw -> { previewInFront(p, raw); Preview pv = previews.get(me); if (pv != null) pv.src = f; });
             }
         }
     }
@@ -2185,13 +2279,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     // ================================================================ jobs
 
     private void startJob(Player p, Job j) {
-        stopJob(p.getUniqueId(), null);
-        int cx1 = j.x1 >> 4, cx2 = j.x2 >> 4, cz1 = j.z1 >> 4, cz2 = j.z2 >> 4;
-        if (!j.spiral) // (no-limit mining doesn't hold the whole area loaded: the workers load the chunks they are in)
-            for (int x = cx1; x <= cx2; x++) for (int z = cz1; z <= cz2; z++) j.chunks.add(((long) x << 32) | (z & 0xFFFFFFFFL));
-        for (Block b : chests(p.getUniqueId())) if (b.getWorld().equals(j.world)) j.chunks.add(((long) (b.getX() >> 4) << 32) | ((b.getZ() >> 4) & 0xFFFFFFFFL));
-        for (long k : j.chunks) j.world.addPluginChunkTicket((int) (k >> 32), (int) k, plugin);
-        jobs.put(p.getUniqueId(), j);
+        startJob(p.getUniqueId(), j);
         if (rod.workersOf(p.getUniqueId()).isEmpty())
             p.sendMessage("§bYou have no Worker Nulls yet - right-click a Worker Null Rod to call some.");
         if (chests(p.getUniqueId()).isEmpty() && j.kind != Kind.FARM)
@@ -2214,7 +2302,374 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         if (msg != null) tell(owner, msg);
     }
 
-    void cleanup() { for (UUID u : new ArrayList<>(jobs.keySet())) stopJob(u, null); }
+    private void startJob(UUID owner, Job j) {
+        stopJob(owner, null);
+        int cx1 = j.x1 >> 4, cx2 = j.x2 >> 4, cz1 = j.z1 >> 4, cz2 = j.z2 >> 4;
+        if (!j.spiral) // (no-limit mining doesn't hold the whole area loaded: the workers load the chunks they are in)
+            for (int x = cx1; x <= cx2; x++) for (int z = cz1; z <= cz2; z++) j.chunks.add(((long) x << 32) | (z & 0xFFFFFFFFL));
+        for (Block b : chests(owner)) if (b.getWorld().equals(j.world)) j.chunks.add(((long) (b.getX() >> 4) << 32) | ((b.getZ() >> 4) & 0xFFFFFFFFL));
+        for (long k : j.chunks) j.world.addPluginChunkTicket((int) (k >> 32), (int) k, plugin);
+        jobs.put(owner, j);
+    }
+
+    private Job buildJob(UUID owner, World w, Schematics.Plan pl, int ox, int oy, int oz) {
+        Job j = new Job(owner, Kind.BUILD, w, ox + pl.minX, oy + pl.minY, oz + pl.minZ, ox + pl.maxX, oy + pl.maxY, oz + pl.maxZ, 1, null, 0);
+        j.plan = pl;
+        j.ox = ox; j.oy = oy; j.oz = oz;
+        j.order = new long[pl.n];
+        for (int i = 0; i < pl.n; i++) j.order[i] = ((long) (pl.y[i] + 4096) << 32) | i;
+        java.util.Arrays.sort(j.order);
+        j.total = pl.n;
+        return j;
+    }
+
+    // ================================================================ cobblestone they put down to reach spots (taken away after a build)
+
+    private final Map<UUID, Set<String>> scaffold = new HashMap<>();
+    private final ArrayDeque<Block> cleaning = new ArrayDeque<>();
+
+    /** Legs tells us about every pillar/bridge block; Worker Nulls on a build remember theirs. */
+    void notePlaced(NullRod.Pair p, Block b) {
+        if (!p.worker || !c().getBoolean("clear-scaffold", true)) return;
+        Job j = jobs.get(p.owner);
+        if (j == null || j.kind != Kind.BUILD) return;
+        scaffold.computeIfAbsent(p.owner, k -> new HashSet<>()).add(str(b));
+        stateDirty = true;
+    }
+
+    /** Queue the owner's leftover cobblestone for removal (blocks the build itself wants there stay). Returns how many. */
+    private int clearScaffold(UUID owner, Job j) {
+        Set<String> set = scaffold.remove(owner);
+        if (set == null || set.isEmpty()) return 0;
+        Set<String> keep = new HashSet<>();
+        if (j != null && j.plan != null) {
+            Schematics.Plan pl = j.plan;
+            String wn = j.world.getName();
+            for (int i = 0; i < pl.n; i++) {
+                String k = wn + "," + (j.ox + pl.x[i]) + "," + (j.oy + pl.y[i]) + "," + (j.oz + pl.z[i]);
+                if (set.contains(k) && !pl.pal.get(pl.p[i]).getMaterial().isAir()) keep.add(k);
+            }
+        }
+        int n = 0;
+        for (String s : set) {
+            if (keep.contains(s)) continue;
+            String[] a = s.split(",");
+            World w = Bukkit.getWorld(a[0]);
+            if (w == null) continue;
+            try { cleaning.add(w.getBlockAt(Integer.parseInt(a[1]), Integer.parseInt(a[2]), Integer.parseInt(a[3]))); n++; }
+            catch (NumberFormatException ignored) { }
+        }
+        stateDirty = true;
+        return n;
+    }
+
+    private void cleaningTick() {
+        int per = Math.max(1, c().getInt("scaffold-clear-per-tick", 6));
+        for (int i = 0; i < per && !cleaning.isEmpty(); i++) {
+            Block b = cleaning.poll();
+            Material m = b.getType();
+            if (m != Material.COBBLESTONE && m != Material.NETHERRACK) continue; // someone already changed it
+            b.getWorld().spawnParticle(Particle.BLOCK, b.getLocation().add(0.5, 0.5, 0.5), 12, 0.3, 0.3, 0.3, b.getBlockData());
+            b.getWorld().playSound(b.getLocation(), Sound.BLOCK_STONE_BREAK, 0.6f, 1f);
+            b.setType(Material.AIR);
+        }
+    }
+
+    // ================================================================ remembering workers and jobs across restarts
+
+    private File stateFile() { return new File(plugin.getDataFolder(), "workers-state.yml"); }
+    private boolean stateDirty, restored;
+    private final Map<UUID, org.bukkit.configuration.ConfigurationSection> waitingRestore = new HashMap<>();
+
+    void saveState() {
+        if (!restored) return; // never overwrite the saved state before it was read back
+        org.bukkit.configuration.file.YamlConfiguration y = new org.bukkit.configuration.file.YamlConfiguration();
+        Set<UUID> owners = new HashSet<>();
+        for (NullRod.Pair p : rod.workersOfAll()) owners.add(p.owner);
+        owners.addAll(jobs.keySet());
+        owners.addAll(scaffold.keySet());
+        owners.addAll(waitingRestore.keySet());
+        for (UUID u : owners) {
+            if (waitingRestore.containsKey(u)) { y.set(u.toString(), waitingRestore.get(u)); continue; } // not back yet: keep it as it was
+            String k = u.toString();
+            List<NullRod.Pair> crew = rod.workersOf(u);
+            if (!crew.isEmpty()) {
+                y.set(k + ".count", crew.size());
+                List<String> at = new ArrayList<>();
+                for (NullRod.Pair p : crew) { Location l = p.body.getLocation(); at.add(l.getWorld().getName() + "," + l.getBlockX() + "," + l.getBlockY() + "," + l.getBlockZ()); }
+                y.set(k + ".at", at);
+            }
+            Set<String> sc = scaffold.get(u);
+            if (sc != null && !sc.isEmpty()) y.set(k + ".scaffold", new ArrayList<>(sc));
+            Job j = jobs.get(u);
+            if (j == null || j.travel) continue;
+            String b = k + ".job.";
+            y.set(b + "kind", j.kind.name());
+            y.set(b + "world", j.world.getName());
+            y.set(b + "box", List.of(j.x1, j.y1, j.z1, j.x2, j.y2, j.z2));
+            y.set(b + "edge", j.edge);
+            y.set(b + "radius", j.radius);
+            y.set(b + "paused", j.pausedByOwner);
+            if (j.center != null) y.set(b + "center", List.of(j.center.getX(), j.center.getY(), j.center.getZ()));
+            if (!j.want.isEmpty()) y.set(b + "want", j.want.stream().map(Material::name).toList());
+            if (j.spiral) { y.set(b + "spiral", true); y.set(b + "c0", List.of(j.c0x, j.c0z, j.maxRing)); }
+            if (j.kind == Kind.BUILD) {
+                if (j.src == null) { y.set(b + "kind", null); continue; } // can't find the file again: nothing to keep
+                y.set(b + "src", j.src.getAbsolutePath());
+                y.set(b + "name", j.srcName);
+                y.set(b + "rot", j.rot.name());
+                y.set(b + "mir", j.mir.name());
+                y.set(b + "origin", List.of(j.ox, j.oy, j.oz));
+                y.set(b + "phase", j.phase);
+                y.set(b + "ord", j.ord);
+                y.set(b + "placed", j.placed);
+                y.set(b + "skipped", j.skipped);
+                if (j.ov != null) for (var en : j.ov.entrySet()) {
+                    Schematics.RegionOverride o = en.getValue();
+                    y.set(b + "ov." + en.getKey().replace('.', '_') + ".name", en.getKey());
+                    y.set(b + "ov." + en.getKey().replace('.', '_') + ".v", List.of(o.x(), o.y(), o.z(), o.rot().name(), o.mir().name(), o.enabled()));
+                }
+                List<Integer> wait = new ArrayList<>(j.waiting);
+                wait.addAll(j.bq);
+                wait.addAll(j.pool);
+                for (var en : ws.entrySet()) if (en.getKey().owner.equals(u) && en.getValue().entry >= 0) wait.add(en.getValue().entry);
+                if (!wait.isEmpty() && wait.size() < 200_000) y.set(b + "waiting", wait);
+            }
+        }
+        try { y.save(stateFile()); stateDirty = false; }
+        catch (IOException ex) { plugin.getLogger().warning("[workers] could not save workers-state.yml: " + ex.getMessage()); }
+    }
+
+    /** Read the saved state; every owner's crew and job come back (now if online, else when they join). */
+    void restoreState() {
+        restored = true;
+        File f = stateFile();
+        if (!f.isFile() || !c().getBoolean("remember-after-restart", true)) return;
+        org.bukkit.configuration.file.YamlConfiguration y = org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(f);
+        for (String k : y.getKeys(false)) {
+            try { waitingRestore.put(UUID.fromString(k), y.getConfigurationSection(k)); } catch (IllegalArgumentException ignored) { }
+        }
+        for (Player p : Bukkit.getOnlinePlayers()) restoreFor(p);
+    }
+
+    @EventHandler
+    public void onJoinRestore(org.bukkit.event.player.PlayerJoinEvent e) {
+        Player p = e.getPlayer();
+        Bukkit.getScheduler().runTaskLater(plugin, () -> { if (p.isOnline()) restoreFor(p); }, 60L);
+    }
+
+    private void restoreFor(Player owner) {
+        ConfigurationSection s = waitingRestore.remove(owner.getUniqueId());
+        if (s == null) return;
+        UUID me = owner.getUniqueId();
+        List<String> sc = s.getStringList("scaffold");
+        if (!sc.isEmpty()) scaffold.computeIfAbsent(me, k -> new HashSet<>()).addAll(sc);
+        int count = s.getInt("count", 0);
+        List<String> at = s.getStringList("at");
+        int made = 0;
+        for (int i = 0; i < count; i++) {
+            Location l = null;
+            if (!at.isEmpty()) {
+                String[] a = at.get(i % at.size()).split(",");
+                World w = Bukkit.getWorld(a[0]);
+                if (w != null) try { l = new Location(w, Integer.parseInt(a[1]) + 0.5, Integer.parseInt(a[2]), Integer.parseInt(a[3]) + 0.5); } catch (NumberFormatException ignored) { }
+            }
+            if (l == null) l = owner.getLocation();
+            l.getChunk().load();
+            if (rod.spawnWorker(owner, l) != null) made++;
+        }
+        ConfigurationSection js = s.getConfigurationSection("job");
+        String kind = js == null ? null : js.getString("kind");
+        if (kind != null) {
+            World w = Bukkit.getWorld(js.getString("world", ""));
+            List<Integer> bx = js.getIntegerList("box");
+            if (w != null && bx.size() == 6) {
+                Kind k = Kind.valueOf(kind);
+                if (k == Kind.BUILD) restoreBuild(owner, js, w);
+                else {
+                    List<Double> cc = js.getDoubleList("center");
+                    Location center = cc.size() == 3 ? new Location(w, cc.get(0), cc.get(1), cc.get(2)) : null;
+                    Job j = new Job(me, k, w, bx.get(0), bx.get(1), bx.get(2), bx.get(3), bx.get(4), bx.get(5), js.getInt("edge", 1), center, js.getInt("radius", 0));
+                    for (String m : js.getStringList("want")) { Material mm = Material.getMaterial(m); if (mm != null) j.want.add(mm); }
+                    if (js.getBoolean("spiral")) {
+                        List<Integer> c0 = js.getIntegerList("c0");
+                        j.spiral = true;
+                        if (c0.size() == 3) { j.c0x = c0.get(0); j.c0z = c0.get(1); j.maxRing = c0.get(2); }
+                    }
+                    j.pausedByOwner = js.getBoolean("paused");
+                    j.paused = j.pausedByOwner;
+                    startJob(me, j);
+                    tell(me, "Back after the restart: " + made + " Worker Nulls, still on their " + k.name().toLowerCase(Locale.ROOT) + " job.");
+                }
+            }
+        } else if (made > 0) tell(me, "Back after the restart: " + made + " Worker Nulls.");
+        stateDirty = true;
+    }
+
+    private void restoreBuild(Player owner, ConfigurationSection js, World w) {
+        UUID me = owner.getUniqueId();
+        File f = new File(js.getString("src", ""));
+        if (!f.isFile()) { tell(me, "Couldn't pick the build back up: the file " + f.getName() + " is gone."); return; }
+        Map<String, Schematics.RegionOverride> ov = new HashMap<>();
+        ConfigurationSection os = js.getConfigurationSection("ov");
+        if (os != null) for (String key : os.getKeys(false)) {
+            List<?> v = os.getList(key + ".v");
+            if (v == null || v.size() != 6) continue;
+            ov.put(os.getString(key + ".name", key), new Schematics.RegionOverride(((Number) v.get(0)).intValue(), ((Number) v.get(1)).intValue(),
+                    ((Number) v.get(2)).intValue(), rot(String.valueOf(v.get(3))), mir(String.valueOf(v.get(4))), Boolean.parseBoolean(String.valueOf(v.get(5)))));
+        }
+        String name = js.getString("name", f.getName());
+        StructureRotation r = rot(js.getString("rot", "NONE"));
+        Mirror m = mir(js.getString("mir", "NONE"));
+        List<Integer> o = js.getIntegerList("origin");
+        int phase = js.getInt("phase"), ord = js.getInt("ord"), placed = js.getInt("placed"), skipped = js.getInt("skipped");
+        List<Integer> wait = js.getIntegerList("waiting");
+        boolean paused = js.getBoolean("paused");
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            Map<String, Object> root;
+            try { root = Schematics.readNbt(f); } catch (Exception ex) { return; }
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                try {
+                    Schematics.Raw raw = Schematics.parse(f.getName(), root);
+                    Schematics.Plan pl = Schematics.place(raw, name, r, m, ov.isEmpty() ? null : ov);
+                    if (pl.n == 0 || o.size() != 3) return;
+                    Job j = buildJob(me, w, pl, o.get(0), o.get(1), o.get(2));
+                    j.src = f; j.srcName = name; j.rot = r; j.mir = m; j.ov = ov.isEmpty() ? null : ov;
+                    j.phase = phase; j.ord = Math.min(ord, j.order.length); j.placed = placed; j.skipped = skipped;
+                    for (int e : wait) if (e >= 0 && e < pl.n) j.bq.add(e);
+                    j.pausedByOwner = paused; j.paused = paused;
+                    startJob(me, j);
+                    tell(me, "Back after the restart: building " + name + " again from " + (j.ord * 100L / Math.max(1, j.order.length)) + "% ("
+                            + (phase == 0 ? "clearing" : "building") + ").");
+                } catch (Exception ex) { plugin.getLogger().warning("[workers] could not restore build: " + ex); }
+            });
+        });
+    }
+
+    // ================================================================ progress bar, lag guard, full-chest warning
+
+    private final Map<UUID, org.bukkit.boss.BossBar> barOf = new HashMap<>();
+    private final Map<UUID, long[]> rate = new HashMap<>(); // owner -> {time ms, ord} a while ago
+
+    private void bars() {
+        boolean on = c().getBoolean("boss-bar", true);
+        for (var it = barOf.entrySet().iterator(); it.hasNext(); ) {
+            var en = it.next();
+            if (!on || !jobs.containsKey(en.getKey()) || jobs.get(en.getKey()).travel) { en.getValue().removeAll(); it.remove(); rate.remove(en.getKey()); }
+        }
+        if (!on) return;
+        for (Job j : jobs.values()) {
+            if (j.travel) continue;
+            Player o = Bukkit.getPlayer(j.owner);
+            org.bukkit.boss.BossBar bar = barOf.computeIfAbsent(j.owner, k -> Bukkit.createBossBar("", org.bukkit.boss.BarColor.BLUE, org.bukkit.boss.BarStyle.SEGMENTED_20));
+            if (o == null) { bar.removeAll(); continue; }
+            if (!bar.getPlayers().contains(o)) bar.addPlayer(o);
+            double prog;
+            String text;
+            if (j.kind == Kind.BUILD && j.order != null) {
+                long len = Math.max(1, j.order.length);
+                prog = (j.phase == 0 ? 0 : 0.5) + 0.5 * Math.min(1.0, j.ord / (double) len);
+                long now = System.currentTimeMillis();
+                long[] r = rate.get(j.owner);
+                long doneNow = (long) j.phase * len + j.ord;
+                String eta = "";
+                if (r == null || doneNow < r[1]) rate.put(j.owner, new long[]{now, doneNow});
+                else if (now - r[0] > 60_000) {
+                    double perMs = (doneNow - r[1]) / (double) (now - r[0]);
+                    if (perMs > 0) {
+                        long left = (long) ((2 * len - doneNow) / perMs / 60_000);
+                        eta = " - about " + (left >= 120 ? left / 60 + " h " + left % 60 + " min" : left + " min") + " left";
+                    }
+                    if (now - r[0] > 600_000) rate.put(j.owner, new long[]{now - 300_000, r[1] + (doneNow - r[1]) / 2}); // keep the window ~5-10 min
+                }
+                text = j.srcName != null ? j.srcName : j.plan.name;
+                text += j.pausedByOwner ? ": PAUSED" : j.needMats ? ": waiting for blocks" : j.phase == 0 ? ": clearing " + Math.round(Math.min(1.0, j.ord / (double) len) * 100) + "%"
+                        : ": building " + Math.round(Math.min(1.0, j.ord / (double) len) * 100) + "%, " + j.placed + " placed";
+                text += eta;
+                bar.setColor(j.needMats || j.pausedByOwner ? org.bukkit.boss.BarColor.RED : j.phase == 0 ? org.bukkit.boss.BarColor.YELLOW : org.bukkit.boss.BarColor.GREEN);
+            } else if (j.spiral) {
+                prog = 1.0;
+                text = "Mining: " + j.broken + " blocks, " + j.chunksSearched + " chunks searched" + (j.pausedByOwner ? " (PAUSED)" : "");
+                bar.setColor(org.bukkit.boss.BarColor.BLUE);
+            } else {
+                prog = j.total > 0 ? Math.min(1.0, j.done() / (double) j.total) : 1.0;
+                text = j.kind.name().charAt(0) + j.kind.name().substring(1).toLowerCase(Locale.ROOT) + ": " + j.broken + " blocks"
+                        + (j.kind == Kind.DIG || j.kind == Kind.TRENCH ? " (" + Math.round(prog * 100) + "%)" : "") + (j.pausedByOwner ? " - PAUSED" : "");
+                bar.setColor(org.bukkit.boss.BarColor.BLUE);
+            }
+            bar.setTitle("Workers - " + text);
+            bar.setProgress(Math.max(0, Math.min(1, prog)));
+        }
+    }
+
+    private final Map<UUID, Integer> rested = new HashMap<>();
+    private int smooth;
+
+    /** When the server lags, send a few workers to rest; bring them back once it runs smooth again. */
+    private void lagCheck() {
+        if (!c().getBoolean("lag-guard.enabled", true)) return;
+        double tps;
+        try { tps = Bukkit.getTPS()[0]; } catch (Throwable ex) { return; }
+        int keep = c().getInt("lag-guard.min-workers", 20);
+        if (tps < c().getDouble("lag-guard.low-tps", 15.0)) {
+            smooth = 0;
+            List<NullRod.Pair> all = rod.workersOfAll();
+            if (all.size() <= keep) return;
+            int cut = Math.max(1, (int) (all.size() * c().getDouble("lag-guard.rest-share", 0.15)));
+            all.sort(java.util.Comparator.comparingInt(x -> { WS st = ws.get(x); return st != null && (st.entry >= 0 || st.target != null) ? 1 : 0; }));
+            for (int i = 0; i < cut && i < all.size() - keep; i++) { NullRod.Pair x = all.get(i); rested.merge(x.owner, 1, Integer::sum); rod.removePair(x); }
+            plugin.getLogger().info("[workers] server is slow (TPS " + String.format(Locale.ROOT, "%.1f", tps) + "): " + cut + " workers resting");
+            for (UUID u : rested.keySet()) { Player o = Bukkit.getPlayer(u); if (o != null) o.sendActionBar(Component.text("Server is slow - some Worker Nulls are resting.", NamedTextColor.GOLD)); }
+        } else if (tps >= c().getDouble("lag-guard.good-tps", 19.3) && !rested.isEmpty() && ++smooth >= 3) {
+            smooth = 0;
+            for (var it = rested.entrySet().iterator(); it.hasNext(); ) {
+                var en = it.next();
+                List<NullRod.Pair> crew = rod.workersOf(en.getKey());
+                Player o = Bukkit.getPlayer(en.getKey());
+                Location at = !crew.isEmpty() ? crew.get(0).body.getLocation() : o != null ? o.getLocation() : null;
+                if (at == null) continue;
+                int back = Math.min(en.getValue(), Math.max(1, en.getValue() / 2));
+                for (int i = 0; i < back; i++) rod.spawnWorker(Bukkit.getOfflinePlayer(en.getKey()), at);
+                if (en.getValue() - back <= 0) it.remove(); else en.setValue(en.getValue() - back);
+            }
+        }
+    }
+
+    private final Map<UUID, Long> warned = new HashMap<>();
+
+    private void chestWarn(Job j) {
+        if (j.kind == Kind.BUILD && free(j.owner)) return;
+        List<Block> cs = chests(j.owner);
+        if (cs.isEmpty()) return;
+        int left = freeSlots(j.owner), warnAt = c().getInt("chest-warn-slots", 27);
+        long now = System.currentTimeMillis();
+        if (left > warnAt || now < warned.getOrDefault(j.owner, 0L)) return;
+        warned.put(j.owner, now + 5 * 60_000L);
+        tell(j.owner, left == 0 ? "Your linked chests are FULL. Add a chest: look at it and type /worker chest"
+                : "Your linked chests are almost full (" + left + " free slots). Add one: look at a chest and type /worker chest");
+    }
+
+    /** One line for the talking Commander: how many workers, what they do, how far along. */
+    String summary(UUID owner) {
+        int n = rod.workersOf(owner).size();
+        Job j = jobs.get(owner);
+        if (n == 0 && j == null) return null;
+        if (j == null || j.travel) return n + " workers, no job (they follow their master)";
+        String what;
+        if (j.kind == Kind.BUILD && j.order != null) {
+            long pc = j.ord * 100L / Math.max(1, j.order.length);
+            what = "building " + (j.srcName != null ? j.srcName : j.plan.name) + ": " + (j.phase == 0 ? "clearing the spot " + pc + "%" : pc + "% built, " + j.placed + " blocks placed")
+                    + (j.needMats ? ", waiting for blocks" : "");
+        } else if (j.spiral) what = "mining " + (j.want.isEmpty() ? "all ores" : j.want.toString().toLowerCase(Locale.ROOT)) + ", " + j.broken + " blocks so far";
+        else what = j.kind.name().toLowerCase(Locale.ROOT) + ", " + j.broken + " blocks so far";
+        return n + " workers, " + what + (j.pausedByOwner ? " (paused)" : "");
+    }
+
+    void cleanup() {        for (var b : barOf.values()) b.removeAll();
+        barOf.clear();
+        saveState();
+        for (UUID u : new ArrayList<>(jobs.keySet())) stopJob(u, null);
+    }
 
     private void tell(UUID owner, String msg) {
         Player o = Bukkit.getPlayer(owner);
@@ -2242,7 +2697,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     // ================================================================ /worker
 
     private static final List<String> SUBS = List.of("pos1", "pos2", "dig", "trench", "mine", "chop", "farm", "collect",
-            "build", "stop", "dismiss", "chest", "trash", "status", "rod", "help");
+            "build", "stop", "pause", "resume", "summon", "dismiss", "cleanup", "chest", "trash", "status", "rod", "help");
 
     @Override
     public boolean onCommand(CommandSender s, Command cmd, String label, String[] a) {
@@ -2371,6 +2826,29 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 });
             }
             case "build" -> buildCmd(p, a);
+            case "pause", "resume" -> {
+                Job j = jobs.get(me);
+                if (j == null) { p.sendMessage("§7They have no job right now."); return true; }
+                boolean pause = sub.equals("pause");
+                j.pausedByOwner = pause;
+                j.paused = pause;
+                stateDirty = true;
+                p.sendMessage(pause ? "§bPaused. The Worker Nulls follow you; the job waits. §f/worker resume §bto go on." : "§bBack to work!");
+            }
+            case "summon", "call" -> {
+                if (!p.hasPermission("orbitalwolves.nullrod")) { p.sendMessage("§cOnly the owner can do that. Use a Worker Null Rod."); return true; }
+                int n;
+                try { n = Integer.parseInt(a[1]); } catch (Exception ex) { p.sendMessage("§cUse: §b/worker summon <number>"); return true; }
+                int cap = c().getInt("max-alive", 0);
+                if (cap > 0) n = Math.min(n, Math.max(0, cap - rod.workersOf(me).size()));
+                n = Math.min(n, c().getInt("summon-max", 200));
+                if (n <= 0) { p.sendMessage("§cYou already have the max Worker Nulls."); return true; }
+                callWorkers(p, n);
+            }
+            case "cleanup" -> {
+                int n = clearScaffold(me, jobs.get(me));
+                p.sendMessage(n > 0 ? "§bTaking away " + n + " cobblestone blocks your Worker Nulls put down." : "§7No leftover cobblestone to take away.");
+            }
             case "dismiss" -> {
                 List<NullRod.Pair> mine = new ArrayList<>(rod.workersOf(me));
                 if (mine.isEmpty()) { p.sendMessage("§7You have no Worker Nulls."); return true; }
@@ -2439,6 +2917,10 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         s.sendMessage("§b/worker chest §7- link/unlink the chest you look at (loot goes there)");
         s.sendMessage("§b/worker trash <item> §7- throw that item away instead of storing it");
         s.sendMessage("§b/worker dismiss <number|half|all> §7- send some Worker Nulls away");
+        s.sendMessage("§b/worker pause §7| §b/worker resume §7- stop the job for a while, then go on");
+        s.sendMessage("§b/worker cleanup §7- take away the cobblestone they put down to reach spots");
+        if (s.hasPermission("orbitalwolves.nullrod")) s.sendMessage("§b/worker build copy §7- copy the building between §b/worker pos1§7 and §b/worker pos2§7, then build it again where you look");
+        if (s.hasPermission("orbitalwolves.nullrod")) s.sendMessage("§b/worker summon <number> §7- call that many Worker Nulls where you look");
         s.sendMessage("§b/worker stop §7| §b/worker status");
         if (s.hasPermission("orbitalwolves.nullrod")) s.sendMessage("§b/worker rod [small|medium|large|mega|all] [player] §7- give the rod");
     }
@@ -2468,9 +2950,10 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
             case "mine" -> out.addAll(List.of("24", "32", "48", "diamond", "iron", "gold", "coal", "emerald", "netherite", "copper", "redstone", "lapis", "quartz"));
             case "chop", "farm", "collect" -> out.addAll(List.of("8", "16", "24", "32", "48"));
             case "dismiss" -> out.addAll(List.of("half", "all", "10", "25", "50"));
+            case "summon", "call" -> out.addAll(List.of("10", "25", "50", "100"));
             case "rod" -> { out.addAll(sizes().keySet()); out.add("all"); }
             case "build" -> {
-                out.addAll(List.of("litematica", "list", "confirm", "rotate", "move", "materials", "cancel", "free"));
+                out.addAll(List.of("litematica", "list", "confirm", "rotate", "move", "materials", "cancel", "free", "copy"));
                 for (File f : files().values()) { String n = f.getName(); out.add(n.substring(0, n.lastIndexOf('.'))); }
             }
             case "trash" -> out.addAll(List.of("cobblestone", "cobbled_deepslate", "dirt", "gravel", "netherrack", "tuff", "diorite", "andesite", "granite"));

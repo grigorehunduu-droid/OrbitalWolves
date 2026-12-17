@@ -140,6 +140,19 @@ null-rod:
       tell-owner: true          # action bar: "Supreme Commander used: ..."
   # Smart squads for normal Nulls and Royal Guards
   squad:
+    flank: true              # most fighters go round the enemy's back
+    use-terrain: true        # hits near lava / a big drop push the enemy that way
+    ranks:
+      enabled: true          # Nulls that win fights level up: Veteran / Elite / Champion (more health + damage)
+      veteran: 3             # kills needed (a player counts as 3)
+      elite: 10
+      champion: 25
+      damage-per-rank: 2.0
+      show-in-name: true
+    post:
+      attack-strangers: true # Nulls on STAY guard that spot: they attack players not on your trust list (/nullrod trust <player>)
+      attack-monsters: true
+      radius: 16
     enabled: true
     roles: {sword: 0.6, shield: 0.15, archer: 0.2}   # share of each job in a legion
     medic: true               # 1 medic per legion (legions of 4+)
@@ -303,6 +316,19 @@ workers:
   place-ticks: 1 # time to place one block (was 4)
   build-reach: 8 # builders break/place up to this far without walking closer
   max-side: 256              # biggest dig area side
+  max-build-blocks: 0        # biggest schematic a build can have; 0 = no limit
+  clear-scaffold: true       # after a build, take away the cobblestone they put down to reach spots (/worker cleanup does it any time)
+  scaffold-clear-per-tick: 6
+  remember-after-restart: true # workers + their job come back after a restart (saved in workers-state.yml)
+  boss-bar: true             # progress bar at the top of the screen while they have a job
+  chest-warn-slots: 27       # warn when the linked chests have this few free slots left
+  summon-max: 200            # most Worker Nulls /worker summon calls at once
+  lag-guard:
+    enabled: true            # server slow: some workers rest; they come back when it runs smooth again
+    low-tps: 15.0
+    good-tps: 19.3
+    min-workers: 20          # never rest below this many
+    rest-share: 0.15         # how many rest each time (15%)
   default-radius: 24
   max-radius: 64              # chop / farm / collect only. /worker mine has no limit
   mine-new-chunks: false      # true = no-limit mining also goes into land nobody has visited yet (makes new chunks: slower, bigger world)
@@ -329,6 +355,9 @@ survival:
   path-searches-per-tick: 6
   suffocation: false       # false = bots never choke in walls; they step out of blocks right away
   smart:
+    arrow-dodge-chance: 0.35 # an arrow flies at a bot: it may jump sideways
+    dodge-explosions: true   # bots jump away from lit TNT / hissing creepers
+    grudge-warning: true     # tell you when someone who attacked you comes within 48 blocks
     build-and-dig: true    # no way through? pillar up, bridge gaps, jump steps
     dig-when-chasing: true # chasing an enemy they mine through walls like a player (never when just following you)
     dig-speed: 1.0         # 1.0 = an Efficiency V netherite pickaxe
@@ -345,7 +374,7 @@ survival:
     webs: true              # cobweb the enemy's feet
     web-seconds: 5
     spare-friends: true     # you hit someone from your realm or an allied realm: your Nulls don't attack them
-    remember-seconds: 60    # who hit you or them: they go after them again on sight for this long
+    remember-seconds: 600    # who hit you or them: they go after them again on sight for this long
   hunger: true             # food bar: they get hungry, eat food, heal when full, starve when empty
   limited-items: true      # pearls, golden apples, rockets, cobwebs, blocks and food run out...
   restock-distance: 8      # ...and get refilled when they come back near you (not in a fight)
@@ -393,6 +422,29 @@ commander-ai:
 # The Gemini API key goes in plugins/OrbitalWolves/gemini-key.txt (not here). Check with /commandervoice.
 # Privacy: what players say near a Commander is sent to Google Gemini to be understood.
 commander-voice:
+  memory: true               # he remembers short facts about you (commander-memory.yml); /commandervoice memory | forget
+  memory-max-notes: 40
+  world-awareness: true      # he knows who and what is around him, your health, your workers
+  run-commands: true         # he can run /worker and /nullrod commands when YOU ask him to
+  allowed-commands: [worker, nullrod]
+  speak-first: true          # he warns you (creeper behind you, low health) and tells you when the workers finish
+  speak-first-cooldown-seconds: 45
+  personality: default       # default | calm | angry | funny  (each player: /commandervoice personality <name>)
+  personalities:
+    default:
+      talk: ""
+    calm:
+      voice: Charon
+      voice-style: "Say slowly, in a calm, deep, quiet voice:"
+      talk: "Quiet, patient and wise. You speak softly and never rush."
+    angry:
+      voice: Fenrir
+      voice-style: "Say in a loud, angry, growling battle voice:"
+      talk: "Hot-headed and furious. You want to fight everything and hate waiting."
+    funny:
+      voice: Puck
+      voice-style: "Say in a playful, cheeky, upbeat voice:"
+      talk: "Cheeky and funny. You make jokes and tease, but you still obey."
   enabled: true
   listen: true                # hear players in voice chat (false = only chat messages)
   chat: true                  # answer chat messages that say "commander" (or right after it talked to you)
@@ -450,3 +502,14 @@ realm-guards:
   captain-trim-pattern: silence
   drop-loot: false           # true = their netherite drops when killed (they respawn, so it would be a farm)
   tab-list: false
+
+# ---------------------------------------------------------------- live map (squaremap website)
+map:
+  enabled: true
+  show-nulls: true               # layer "Nulls": workers, fighters, commanders, Supreme, Wraiths, Assassins
+  show-guards: true              # layer "Realm Guards"
+  nulls-hidden-by-default: true  # the Nulls layer starts unticked (tick it in the map's layer box) - keeps them hidden from casual visitors
+  guards-hidden-by-default: false
+  show-owner: true               # the owner's name in the tooltip
+  icon-size: 16
+  update-ticks: 40               # how often the icons move (40 = every 2 s)

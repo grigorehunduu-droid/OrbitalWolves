@@ -212,8 +212,154 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         }
     }
 
-    // ================================================================ every 5 ticks
+    // ================================================================ personality, memory, eyes, speaking first
 
+    /** Voice + speaking style for the line being made on this thread (each owner can pick a personality). */
+    private static final ThreadLocal<String[]> VOICE = new ThreadLocal<>();
+
+    private String personality(UUID owner) {
+        return cfg().getString("personality-of." + owner, cfg().getString("personality", "default")).toLowerCase(Locale.ROOT);
+    }
+
+    private ConfigurationSection pers(UUID owner) {
+        ConfigurationSection s = cfg().getConfigurationSection("personalities." + personality(owner));
+        return s;
+    }
+
+    private String[] voiceFor(UUID owner) {
+        ConfigurationSection s = pers(owner);
+        String v = s != null ? s.getString("voice", null) : null, st = s != null ? s.getString("voice-style", null) : null;
+        return new String[]{v != null ? v : cfg().getString("voice", "Algenib"), st != null ? st : cfg().getString("voice-style", "Say in a cold, deep, calm commanding voice:")};
+    }
+
+    private String voiceName() { String[] v = VOICE.get(); return v != null ? v[0] : cfg().getString("voice", "Algenib"); }
+    private String voiceStyle() { String[] v = VOICE.get(); return v != null ? v[1] : cfg().getString("voice-style", "Say in a cold, deep, calm commanding voice:"); }
+
+    // memory: short notes the Commander keeps about his master (saved, so they survive restarts)
+    private File memFile() { return new File(plugin.getDataFolder(), "commander-memory.yml"); }
+    private org.bukkit.configuration.file.YamlConfiguration mem;
+
+    private synchronized List<String> notes(UUID owner) {
+        if (mem == null) mem = org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(memFile());
+        return new ArrayList<>(mem.getStringList(owner.toString()));
+    }
+
+    private synchronized void remember(UUID owner, String note) {
+        if (note == null || note.isBlank() || note.length() > 200) return;
+        List<String> l = notes(owner);
+        for (String x : l) if (x.equalsIgnoreCase(note.trim())) return;
+        l.add(note.trim());
+        int max = cfg().getInt("memory-max-notes", 40);
+        while (l.size() > max) l.remove(0);
+        mem.set(owner.toString(), l);
+        try { mem.save(memFile()); } catch (Exception ex) { fail("memory: " + ex.getMessage()); }
+    }
+
+    private synchronized int forget(UUID owner) {
+        int n = notes(owner).size();
+        mem.set(owner.toString(), null);
+        try { mem.save(memFile()); } catch (Exception ignored) { }
+        return n;
+    }
+
+    /** What he can see around him right now. */
+    private String eyes(NullRod.Pair c, Player speaker) {
+        StringBuilder sb = new StringBuilder();
+        Location at = c.body.getLocation();
+        List<String> ppl = new ArrayList<>();
+        for (Player pl : at.getWorld().getPlayers()) {
+            if (pl.equals(speaker) || pl.getGameMode() == org.bukkit.GameMode.SPECTATOR) continue;
+            double d = pl.getLocation().distance(at);
+            if (d <= 96) ppl.add(pl.getName() + " (" + Math.round(d) + " blocks, hp " + Math.round(pl.getHealth()) + ")");
+        }
+        sb.append("Players near you: ").append(ppl.isEmpty() ? "none" : String.join(", ", ppl)).append(". ");
+        Map<String, Integer> mobs = new HashMap<>();
+        for (var e : at.getWorld().getNearbyEntities(at, 32, 16, 32))
+            if (e instanceof org.bukkit.entity.Enemy && rod.pairOfBody(e.getUniqueId()) == null) mobs.merge(e.getType().name().toLowerCase(Locale.ROOT).replace('_', ' '), 1, Integer::sum);
+        sb.append("Monsters within 32 blocks: ").append(mobs.isEmpty() ? "none" : mobs.toString().replaceAll("[{}]", "")).append(". ");
+        Player o = Bukkit.getPlayer(c.owner);
+        if (o != null) {
+            Location ol = o.getLocation();
+            sb.append("Your master is at ").append(ol.getBlockX()).append(" ").append(ol.getBlockY()).append(" ").append(ol.getBlockZ())
+                    .append(" with ").append(Math.round(o.getHealth())).append(" health. ");
+        }
+        String w = rod.workers != null ? rod.workers.summary(c.owner) : null;
+        if (w != null) sb.append("Worker NULLs: ").append(w).append(". ");
+        World wd = at.getWorld();
+        sb.append("Weather: ").append(wd.isThundering() ? "storm" : wd.hasStorm() ? "snow/rain" : "clear").append(".");
+        return sb.toString();
+    }
+
+    private static final String COMMANDS = "Commands you can run for your master (field \"command\", without the slash, only when your master clearly asks for that): "
+            + "worker mine <ore...> (no number = no limit; ores like diamond_ore, iron_ore, nether_quartz_ore, ancient_debris) | worker mine <radius> <ore...> | "
+            + "worker chop | worker farm | worker collect | worker stop | worker pause | worker resume | worker status | "
+            + "worker dismiss <number|half|all> | worker summon <number> | worker build litematica | worker build confirm | worker build free on|off | worker cleanup | "
+            + "nullrod follow | nullrod stay | nullrod guard | nullrod calm | nullrod trust <player> | nullrod untrust <player>. "
+            + "Put \"\" when no command is needed.";
+
+    // speaking first: short warnings and news, at most one per kind every little while
+    private final Map<String, Long> noticeCd = new HashMap<>();
+
+    @Override
+    public void notice(UUID owner, String kind, String line) {
+        if (!on() || !cfg().getBoolean("speak-first", true)) return;
+        NullRod.Pair c = null;
+        Player o = Bukkit.getPlayer(owner);
+        for (NullRod.Pair p : commanders()) if (p.owner.equals(owner)) { c = p; if (o != null && p.body.getWorld().equals(o.getWorld())) break; }
+        if (c == null) return;
+        String ck = owner + ":" + kind;
+        long now = System.currentTimeMillis();
+        if (now < noticeCd.getOrDefault(ck, 0L)) return;
+        noticeCd.put(ck, now + cfg().getLong("speak-first-cooldown-seconds", 45) * 1000L);
+        NullRod.Pair cc = c;
+        String k = key();
+        File f = cacheFile(line);
+        if (f.exists() || k == null || api == null || !rate()) { say(cc, line, f.exists() ? readPcm(f) : null); return; }
+        String[] v = voiceFor(owner);
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            VOICE.set(v);
+            short[] pcm = null;
+            try { pcm = speech(k, line); if (pcm != null) writePcm(f, pcm); } catch (Exception ex) { fail(ex.getMessage()); }
+            finally { VOICE.remove(); }
+            short[] out = pcm;
+            Bukkit.getScheduler().runTask(plugin, () -> say(cc, line, out));
+        });
+    }
+
+    private void watch(List<NullRod.Pair> cmds) {
+        if (!cfg().getBoolean("speak-first", true)) return;
+        Set<UUID> done = new HashSet<>();
+        for (NullRod.Pair c : cmds) {
+            if (!done.add(c.owner)) continue;
+            Player o = Bukkit.getPlayer(c.owner);
+            if (o == null || !o.getWorld().equals(c.body.getWorld()) || o.getLocation().distanceSquared(c.body.getLocation()) > 48 * 48) continue;
+            Location ol = o.getLocation();
+            org.bukkit.util.Vector look = ol.getDirection().setY(0);
+            for (var e : o.getNearbyEntities(7, 3, 7)) {
+                if (!(e instanceof org.bukkit.entity.Creeper || e instanceof org.bukkit.entity.Enemy) || rod.pairOfBody(e.getUniqueId()) != null) continue;
+                org.bukkit.util.Vector to = e.getLocation().toVector().subtract(ol.toVector()).setY(0);
+                if (to.lengthSquared() < 0.01 || look.lengthSquared() < 0.01 || look.normalize().dot(to.normalize()) > -0.3) continue; // only behind you
+                boolean creeper = e instanceof org.bukkit.entity.Creeper;
+                notice(c.owner, creeper ? "creeper" : "behind", line(c.owner, creeper ? "creeper" : "behind"));
+                break;
+            }
+            double max = o.getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH) != null ? o.getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH).getValue() : 20;
+            if (o.getHealth() < max * 0.3 && !o.isDead()) notice(c.owner, "hurt", line(c.owner, "hurt"));
+        }
+    }
+
+    private String line(UUID owner, String kind) {
+        List<String> l = cfg().getStringList("first-lines." + kind);
+        if (l.isEmpty()) l = switch (kind) {
+            case "creeper" -> List.of("Master. A creeper, right behind you.", "Creeper behind you. Move.");
+            case "behind" -> List.of("Something is behind you, master.", "Behind you. Turn around.");
+            case "hurt" -> List.of("You are badly hurt, master. Fall back and heal.", "Your health is low. Retreat, I will cover you.");
+            default -> List.of("Master.");
+        };
+        return l.get(ThreadLocalRandom.current().nextInt(l.size()));
+    }
+
+    // ================================================================ every 5 ticks
     private List<NullRod.Pair> commanders() {
         List<NullRod.Pair> out = new ArrayList<>();
         for (NullRod.Pair p : rod.pairs()) if (p.supreme && p.body.isValid() && !p.body.isDead()) out.add(p); // only the Supreme Commander talks
@@ -244,6 +390,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         }
         listening.retainAll(near);
         listening.addAll(near);
+        if (ticks % 4 == 0 && on()) watch(cmds);
         // someone finished talking (a short silence)
         long now = System.currentTimeMillis(), gap = cfg().getLong("silence-ms", 700);
         for (var en : ears.entrySet()) {
@@ -341,7 +488,15 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 + "scrambled names and netherite armor. You are cold, calm, loyal to {owner} and a little eerie; you talk like a battle-hardened commander. "
                 + "Your replies are spoken out loud: 1 or 2 short sentences, at most 25 words, no emojis, no *actions*. "
                 + "Answer in the language the speaker used (often Romanian or English). Never say you are an AI.");
+        ConfigurationSection ps = pers(c.owner);
+        String talk = ps != null ? ps.getString("talk", "") : "";
+        boolean isMaster = speaker.getUniqueId().equals(c.owner);
+        List<String> notes = cfg().getBoolean("memory", true) ? notes(c.owner) : List.of();
         return tpl.replace("{role}", role).replace("{owner}", owner)
+                + (talk.isBlank() ? "" : "\nYour personality: " + talk)
+                + (notes.isEmpty() ? "" : "\nThings you remember about " + owner + ": " + String.join("; ", notes) + ".")
+                + (cfg().getBoolean("world-awareness", true) ? "\nWhat you see: " + eyes(c, speaker) : "")
+                + (isMaster && cfg().getBoolean("run-commands", true) ? "\n" + COMMANDS : "")
                 + "\nRight now: health " + Math.round(c.body.getHealth()) + "/" + Math.round(SupremeAI.maxHp(c)) + ", fighting " + fight + ", "
                 + army + " NULLs in the army, in the " + where + ", " + (time > 12500 && time < 23500 ? "night" : "day") + "."
                 + "\nThe speaker is " + speaker.getName() + (speaker.getUniqueId().equals(c.owner) ? ", your master." : ", not your master (you don't take orders from them).");
@@ -361,14 +516,18 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         boolean master = pl.getUniqueId().equals(c.owner);
         String speaker = pl.getName();
         UUID pid = pl.getUniqueId();
+        String[] voice = voiceFor(c.owner);
         pl.sendActionBar(net.kyori.adventure.text.Component.text(cfg().getString("name", "Supreme Commander") + " is thinking...",
                 net.kyori.adventure.text.format.NamedTextColor.DARK_PURPLE));
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            VOICE.set(voice);
             try {
                 JsonObject r = gk != null ? groqThink(gk, sys, hist, speaker, text, wav, players) : null;
                 if (r == null && k != null) { r = think(k, sys, hist, speaker, text, wav); if (r != null) lastBrain = "Gemini " + textModel; }
                 if (r == null) return;
                 String heard = str(r, "heard"), reply = str(r, "reply").trim(), order = str(r, "order"), target = str(r, "target");
+                String command = str(r, "command").trim(), note = str(r, "remember").trim();
+                if (master && !note.isEmpty() && cfg().getBoolean("memory", true)) remember(c.owner, note);
                 if (reply.isEmpty()) return; // they weren't talking to the Commander
                 Feed feed = cfg().getBoolean("speak", true) && api != null && k != null ? new Feed() : null;
                 Bukkit.getScheduler().runTask(plugin, () -> {
@@ -382,12 +541,13 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                     if (feed != null) playFeed(c, feed); // voice plays while it is being made
                     Player p = Bukkit.getPlayer(pid);
                     if (master && p != null && cfg().getBoolean("voice-orders", true)) obey(p, order, target);
+                    if (master && p != null && !command.isEmpty() && cfg().getBoolean("run-commands", true)) run(p, command);
                 });
                 if (feed != null) {
                     long s0 = System.currentTimeMillis();
                     boolean ok = false;
                     try { ok = speakStream(k, reply, feed); } catch (Exception ex) { fail("speaking: " + ex.getMessage()); }
-                    if (!ok) { short[] pcm = speech(k, reply); if (pcm != null) { feed.firstAt = System.currentTimeMillis(); feed.q.add(pcm); } }
+                    if (!ok) { short[] pcm = speech(k, reply); if (pcm != null) { feed.firstAt = System.currentTimeMillis(); feed.q.add(pcm); } else voiceResting(pid); }
                     feed.done = true;
                     if (cfg().getBoolean("log-timing", true)) plugin.getLogger().info("[commander-voice] voice started after "
                             + (feed.firstAt > 0 ? (feed.firstAt - s0) + " ms" : "- (no voice)") + ", fully made after " + (System.currentTimeMillis() - s0) + " ms" + (ok ? " (streamed)" : ""));
@@ -395,9 +555,30 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
             } catch (Exception ex) {
                 fail(ex.getMessage());
             } finally {
+                VOICE.remove();
                 busy.remove(cid);
             }
         });
+    }
+
+    /** Run a command he was asked for, as his master - only the kinds on the allowed list. */
+    private void run(Player o, String command) {
+        String cmd = command.startsWith("/") ? command.substring(1) : command;
+        String first = cmd.split(" ")[0].toLowerCase(Locale.ROOT);
+        if (!cfg().getStringList("allowed-commands").isEmpty() ? !cfg().getStringList("allowed-commands").contains(first) : !(first.equals("worker") || first.equals("nullrod"))) return;
+        if (cmd.contains(";") || cmd.length() > 120) return;
+        plugin.getLogger().info("[commander-voice] runs for " + o.getName() + ": /" + cmd);
+        o.performCommand(cmd);
+    }
+
+    private final Map<UUID, Long> restNote = new ConcurrentHashMap<>();
+
+    /** No voice could be made (free daily limit used up): say so once in a while, words still come in chat. */
+    private void voiceResting(UUID pid) {
+        long now = System.currentTimeMillis();
+        if (now < restNote.getOrDefault(pid, 0L)) return;
+        restNote.put(pid, now + 3 * 3600_000L);
+        Bukkit.getScheduler().runTask(plugin, () -> { Player p = Bukkit.getPlayer(pid); if (p != null) p.sendMessage("§8(The Commander's voice is resting - Google's free voice limit is used up for now. He answers in chat.)"); });
     }
 
     private void obey(Player o, String order, String target) {
@@ -623,7 +804,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         p.append("Players online: ").append(String.join(", ", players)).append("\n");
         if (wav != null) p.append(speaker).append(" said out loud (heard through a microphone, may have small mistakes): \"").append(heard).append("\"\n");
         else p.append(speaker).append(" wrote in chat: \"").append(heard).append("\"\n");
-        p.append("Answer with a JSON object only: {\"reply\": your spoken answer, \"order\": \"none\" | \"follow\" | \"stay\" | \"guard\" | \"calm\" | \"attack\", \"target\": player name or \"\"}. "
+        p.append("Answer with a JSON object only: {\"reply\": your spoken answer, \"order\": \"none\" | \"follow\" | \"stay\" | \"guard\" | \"calm\" | \"attack\", \"target\": player name or \"\", \"command\": a command from your list or \"\", \"remember\": a short fact worth remembering about your master (a place, a like, a name) or \"\"}. "
                 + "If they are not talking to you (talking to someone else, noise, random words), reply must be \"\". "
                 + "order: attack = hunt a player down and kill them (target = that player's exact name from the list), "
                 + "calm = stop / call off the hunt, follow / stay / guard = orders for the NULL army; otherwise none. "
@@ -764,7 +945,8 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         prompt.append("Fill in: heard = what ").append(speaker).append(" said, written out. reply = your spoken answer. "
                 + "If it is silence, noise, music, or people talking to each other and not to you, reply must be an empty string. "
                 + "order = an order if they gave one: attack = hunt a player down and kill them (target = that player's name), "
-                + "calm = stop / call off the hunt, follow / stay / guard = orders for the NULL army; otherwise none.");
+                + "calm = stop / call off the hunt, follow / stay / guard = orders for the NULL army; otherwise none. "
+                + "command = a command from your list when your master asks for that (else empty). remember = a short fact worth remembering about your master (else empty).");
         JsonObject body = new JsonObject();
         JsonObject si = new JsonObject();
         si.add("parts", arr(part("text", sys)));
@@ -788,7 +970,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         gc.addProperty("maxOutputTokens", 400);
         gc.addProperty("responseMimeType", "application/json");
         gc.add("responseSchema", JsonParser.parseString("{\"type\":\"OBJECT\",\"properties\":{\"heard\":{\"type\":\"STRING\"},\"reply\":{\"type\":\"STRING\"},"
-                + "\"order\":{\"type\":\"STRING\",\"enum\":[\"none\",\"follow\",\"stay\",\"guard\",\"calm\",\"attack\"]},\"target\":{\"type\":\"STRING\"}},"
+                + "\"order\":{\"type\":\"STRING\",\"enum\":[\"none\",\"follow\",\"stay\",\"guard\",\"calm\",\"attack\"]},\"target\":{\"type\":\"STRING\"},\"command\":{\"type\":\"STRING\"},\"remember\":{\"type\":\"STRING\"}},"
                 + "\"required\":[\"heard\",\"reply\",\"order\"]}"));
         body.add("generationConfig", gc);
         long t0 = System.currentTimeMillis();
@@ -824,8 +1006,8 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
     }
 
     private String ttsBody(String line) {
-        String style = cfg().getString("voice-style", "Say in a cold, deep, calm commanding voice:");
-        String voice = cfg().getString("voice", "Algenib");
+        String style = voiceStyle();
+        String voice = voiceName();
         JsonObject body = new JsonObject();
         JsonObject c = new JsonObject();
         c.add("parts", arr(part("text", style + " " + line)));
@@ -999,7 +1181,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
 
     private File cacheFile(String line) {
         try {
-            byte[] h = MessageDigest.getInstance("SHA-1").digest((cfg().getString("voice", "Algenib") + "|" + cfg().getString("voice-style", "") + "|" + line).getBytes(StandardCharsets.UTF_8));
+            byte[] h = MessageDigest.getInstance("SHA-1").digest((voiceName() + "|" + (VOICE.get() != null ? voiceStyle() : cfg().getString("voice-style", "")) + "|" + line).getBytes(StandardCharsets.UTF_8));
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < 10; i++) sb.append(String.format("%02x", h[i]));
             return new File(cacheDir, sb + ".pcm");
@@ -1035,6 +1217,24 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 event(c, "test");
                 s.sendMessage("§5The Supreme Commander is testing his voice" + (key() == null ? " §c(no Gemini key yet: chat only)" : "") + "§5.");
             }
+            case "personality", "voice" -> {
+                if (!(s instanceof Player pl)) { s.sendMessage("§cPlayers only."); return true; }
+                ConfigurationSection all = cfg().getConfigurationSection("personalities");
+                List<String> names = all == null ? List.of() : new ArrayList<>(all.getKeys(false));
+                if (a.length < 2 || !names.contains(a[1].toLowerCase(Locale.ROOT))) { s.sendMessage("§5Personalities: §f" + String.join(", ", names) + " §7(now: " + personality(pl.getUniqueId()) + ")"); return true; }
+                cfg().set("personality-of." + pl.getUniqueId(), a[1].toLowerCase(Locale.ROOT));
+                plugin.saveConfig();
+                s.sendMessage("§5Your Supreme Commander is now §f" + a[1].toLowerCase(Locale.ROOT) + "§5.");
+            }
+            case "memory" -> {
+                if (!(s instanceof Player pl)) { s.sendMessage("§cPlayers only."); return true; }
+                List<String> n = notes(pl.getUniqueId());
+                s.sendMessage("§5He remembers (" + n.size() + "): §f" + (n.isEmpty() ? "nothing yet" : String.join(" §8|§f ", n)));
+            }
+            case "forget" -> {
+                if (!(s instanceof Player pl)) { s.sendMessage("§cPlayers only."); return true; }
+                s.sendMessage("§5He forgot " + forget(pl.getUniqueId()) + " things.");
+            }
             case "models" -> {
                 textModel = null; ttsModel = null; thinkModes.clear(); blocked.clear(); listed = false; badText = false; badTts = false; groqList = null;
                 s.sendMessage("§5It will look for the best Gemini models again on the next line.");
@@ -1048,6 +1248,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 s.sendMessage("§7Models: §f" + (textModel == null ? "auto" : textModel) + "§7 / §f" + (ttsModel == null ? "auto" : ttsModel));
                 if (lastError != null) s.sendMessage("§7Last problem: §c" + lastError);
                 s.sendMessage("§7/commandervoice test §8- §7say a test line · §7/commandervoice models §8- §7pick models again");
+                s.sendMessage("§7/commandervoice personality <name> §8- §7his voice + manner · §7/commandervoice memory §8|§7 forget");
             }
         }
         return true;
@@ -1055,7 +1256,8 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
 
     @Override
     public List<String> onTabComplete(CommandSender s, Command c, String l, String[] a) {
-        return a.length == 1 ? List.of("status", "test", "models") : List.of();
+        if (a.length == 2 && (a[0].equalsIgnoreCase("personality") || a[0].equalsIgnoreCase("voice"))) { ConfigurationSection all = cfg().getConfigurationSection("personalities"); return all == null ? List.of() : new ArrayList<>(all.getKeys(false)); }
+        return a.length == 1 ? List.of("status", "test", "models", "personality", "memory", "forget") : List.of();
     }
 
     @Override

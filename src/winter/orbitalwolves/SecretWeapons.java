@@ -99,7 +99,12 @@ final class SecretWeapons implements Listener, CommandExecutor, TabCompleter {
                 "Right-click: throw it. Bursts into bats", "and every bat becomes a Null when it lands.");
         kind("swap", Material.POPPED_CHORUS_FRUIT, "Swap Rod", NamedTextColor.DARK_AQUA,
                 "Right-click who you look at:", "you instantly swap places.");
-    }
+        kind("spy", Material.SPYGLASS, "Spy Glass", NamedTextColor.DARK_GRAY,
+                "Right-click a player: you turn invisible", "and silently follow them. Right-click again to stop.");
+        kind("weather", Material.HEART_OF_THE_SEA, "Weather Rod", NamedTextColor.BLUE,
+                "Right-click: sun -> snow/rain -> storm.", "Sneak + right-click: day / night.");
+        kind("timefreeze", Material.CLOCK, "Time Freeze", NamedTextColor.GOLD,
+                "Right-click: everything within 20 blocks", "stops for 5s - except you and your Nulls.");    }
 
     private final OrbitalWolves plugin;
     private final NullRod nulls;
@@ -205,6 +210,9 @@ final class SecretWeapons implements Listener, CommandExecutor, TabCompleter {
         e.setUseInteractedBlock(Event.Result.DENY);
         if (id.equals("yeet")) return;
         if (id.equals("ghost")) { toggleGhost(p); return; }
+        if (id.equals("spy")) { spy(p); return; }
+        if (id.equals("weather")) { if (ready(p, id)) weather(p); return; }
+        if (id.equals("timefreeze")) { if (ready(p, id)) timeFreeze(p); return; }
         switch (id) {
             case "blackhole" -> { Location l = aimBlock(p, 300); if (l == null) { miss(p); return; } if (ready(p, id)) blackHole(p, l); }
             case "storm" -> { Location l = aimBlock(p, 300); if (l == null) { miss(p); return; } if (ready(p, id)) storm(p, l); }
@@ -582,10 +590,126 @@ final class SecretWeapons implements Listener, CommandExecutor, TabCompleter {
         }
     }
 
-    // ================================================================ shared events
+    // ================================================================ 13. spy glass
 
+    private final Map<UUID, UUID> spying = new HashMap<>(); // spy -> target
+    private int spyTick;
+
+    private void spy(Player p) {
+        if (spying.remove(p.getUniqueId()) != null) { unghost(p); p.sendActionBar(Component.text("Stopped spying.", NamedTextColor.GRAY)); return; }
+        RayTraceResult r = p.getWorld().rayTrace(p.getEyeLocation(), p.getEyeLocation().getDirection(), 200, FluidCollisionMode.NEVER, true, 1.0,
+                e -> e instanceof Player && !e.equals(p));
+        Player t = r != null && r.getHitEntity() instanceof Player tp ? tp : null;
+        if (t == null) { miss(p); return; }
+        if (!ghosts.contains(p.getUniqueId())) toggleGhost(p);
+        spying.put(p.getUniqueId(), t.getUniqueId());
+        p.teleport(behind(t));
+        p.sendMessage(Component.text("Spying on " + t.getName() + ". Nobody sees you. Right-click the Spy Glass again to stop.", NamedTextColor.GRAY));
+    }
+
+    private static Location behind(Player t) {
+        Location l = t.getLocation();
+        Vector back = l.getDirection().setY(0);
+        if (back.lengthSquared() < 0.01) back = new Vector(0, 0, 1);
+        Location at = l.clone().subtract(back.normalize().multiply(6)).add(0, 2, 0);
+        at.setDirection(l.toVector().subtract(at.toVector()));
+        return at;
+    }
+
+    private void spyTick() {
+        if (spying.isEmpty() || ++spyTick % 20 != 0) return;
+        for (var en : new ArrayList<>(spying.entrySet())) {
+            Player p = Bukkit.getPlayer(en.getKey()), t = Bukkit.getPlayer(en.getValue());
+            if (p == null) { spying.remove(en.getKey()); continue; }
+            if (t == null) { spying.remove(en.getKey()); unghost(p); p.sendActionBar(Component.text("They left - stopped spying.", NamedTextColor.GRAY)); continue; }
+            if (!ghosts.contains(p.getUniqueId())) { spying.remove(en.getKey()); continue; } // ghost ended (you hit someone)
+            if (!p.getWorld().equals(t.getWorld()) || p.getLocation().distanceSquared(t.getLocation()) > 24 * 24) p.teleport(behind(t));
+            ItemStack h = t.getInventory().getItemInMainHand();
+            Location l = t.getLocation();
+            p.sendActionBar(Component.text(t.getName() + ": " + l.getBlockX() + " " + l.getBlockY() + " " + l.getBlockZ() + " | hp " + Math.round(t.getHealth())
+                    + " | holding " + (h.getType().isAir() ? "nothing" : h.getType().name().toLowerCase().replace('_', ' ')), NamedTextColor.GRAY));
+        }
+    }
+
+    // ================================================================ 14. weather rod
+
+    private void weather(Player p) {
+        World w = p.getWorld();
+        if (p.isSneaking()) {
+            long time = w.getTime();
+            boolean night = time >= 12500 && time < 23500;
+            w.setTime(night ? 1000 : 13000);
+            p.sendActionBar(Component.text(night ? "Good morning!" : "Good night!", NamedTextColor.BLUE));
+            w.playSound(p.getLocation(), Sound.BLOCK_BELL_USE, 1f, night ? 1.4f : 0.6f);
+            return;
+        }
+        String now;
+        if (w.isThundering()) { w.setStorm(false); w.setThundering(false); w.setClearWeatherDuration(20 * 60 * 15); now = "Sunny"; }
+        else if (w.hasStorm()) { w.setThundering(true); w.setThunderDuration(20 * 60 * 10); now = "Storm"; }
+        else { w.setStorm(true); w.setWeatherDuration(20 * 60 * 15); now = "Snow / rain"; }
+        p.sendActionBar(Component.text("Weather: " + now, NamedTextColor.BLUE));
+        w.spawnParticle(Particle.CLOUD, p.getLocation().add(0, 2.5, 0), 40, 1.2, 0.3, 1.2, 0.02);
+        w.playSound(p.getLocation(), Sound.ITEM_TRIDENT_THUNDER, 0.6f, 1.5f);
+    }
+
+    // ================================================================ 15. time freeze
+
+    private final Map<UUID, Long> aiOff = new HashMap<>();         // mobs whose AI is stopped -> until
+    private final Map<UUID, Long> stoppedShots = new HashMap<>();  // projectiles hanging in the air -> until
+
+    private void timeFreeze(Player p) {
+        int secs = cfg().getInt("timefreeze.seconds", 5);
+        double r = cfg().getDouble("timefreeze.radius", 20);
+        long until = System.currentTimeMillis() + secs * 1000L;
+        int n = 0;
+        for (Entity e : p.getNearbyEntities(r, r, r)) {
+            if (e instanceof Projectile pr) {
+                pr.setVelocity(new Vector(0, 0, 0)); pr.setGravity(false); stoppedShots.put(pr.getUniqueId(), until); continue;
+            }
+            if (!(e instanceof LivingEntity le) || nulls.isFriendly(p.getUniqueId(), e)) continue;
+            if (e instanceof Player pl) {
+                if (pl.getGameMode() == GameMode.CREATIVE || pl.getGameMode() == GameMode.SPECTATOR || frozen.containsKey(pl.getUniqueId())) continue;
+                frozen.put(pl.getUniqueId(), new Frozen(pl.getLocation(), new ArrayList<>(), until));
+                pl.sendActionBar(Component.text("Time stopped.", NamedTextColor.GOLD));
+            } else if (e instanceof org.bukkit.entity.Mob m && m.hasAI()) {
+                m.setAI(false); aiOff.put(m.getUniqueId(), until);
+            } else continue;
+            le.setVelocity(new Vector(0, 0, 0));
+            n++;
+        }
+        World w = p.getWorld();
+        w.playSound(p.getLocation(), Sound.BLOCK_BEACON_DEACTIVATE, 2f, 0.5f);
+        for (int i = 0; i < 120; i++) {
+            Vector v = Vector.getRandom().subtract(new Vector(0.5, 0.5, 0.5)).normalize().multiply(r * 0.6);
+            w.spawnParticle(Particle.END_ROD, p.getLocation().add(0, 1, 0).add(v), 1, 0, 0, 0, 0);
+        }
+        p.sendActionBar(Component.text("Time stopped for " + secs + "s (" + n + " frozen).", NamedTextColor.GOLD));
+    }
+
+    private void timeTick() {
+        if (aiOff.isEmpty() && stoppedShots.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        for (var it = aiOff.entrySet().iterator(); it.hasNext(); ) {
+            var en = it.next();
+            if (now < en.getValue()) continue;
+            if (Bukkit.getEntity(en.getKey()) instanceof org.bukkit.entity.Mob m) m.setAI(true);
+            it.remove();
+        }
+        for (var it = stoppedShots.entrySet().iterator(); it.hasNext(); ) {
+            var en = it.next();
+            Entity e = Bukkit.getEntity(en.getKey());
+            if (e == null) { it.remove(); continue; }
+            if (now < en.getValue()) { e.setVelocity(new Vector(0, 0, 0)); continue; }
+            e.setGravity(true);
+            it.remove();
+        }
+    }
+
+    // ================================================================ shared events
     private void tick() {
         long now = System.currentTimeMillis();
+        spyTick();
+        timeTick();
         for (Map.Entry<UUID, Frozen> en : new ArrayList<>(frozen.entrySet())) {
             Entity e = Bukkit.getEntity(en.getKey());
             if (e == null || !e.isValid() || now > en.getValue().until()) { unfreeze(en.getKey()); continue; }
@@ -673,6 +797,11 @@ final class SecretWeapons implements Listener, CommandExecutor, TabCompleter {
     void cleanup() {
         for (UUID id : new ArrayList<>(frozen.keySet())) unfreeze(id);
         for (UUID id : new ArrayList<>(cursed.keySet())) uncurse(id);
+        for (UUID id : aiOff.keySet()) if (Bukkit.getEntity(id) instanceof org.bukkit.entity.Mob m) m.setAI(true);
+        aiOff.clear();
+        for (UUID id : stoppedShots.keySet()) { Entity e = Bukkit.getEntity(id); if (e != null) e.setGravity(true); }
+        stoppedShots.clear();
+        spying.clear();
         for (UUID id : new ArrayList<>(ghosts)) { Player g = Bukkit.getPlayer(id); if (g != null) unghost(g); else ghosts.remove(id); }
         for (List<BlockState> h : new ArrayList<>(holes)) closeHole(h);
         for (UUID id : tempEntities) { Entity e = Bukkit.getEntity(id); if (e != null) e.remove(); }
