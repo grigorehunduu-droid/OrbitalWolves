@@ -2382,7 +2382,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
                 catch (NumberFormatException ex) { p.sendMessage("§cUse: §b/worker dismiss <number|half|all>"); return true; }
                 // the ones with nothing in their hands go first, then the farthest from you
                 Location at = p.getLocation();
-                mine.sort(java.util.Comparator.<NullRod.Pair>comparingInt(x -> { WS s = ws.get(x); return s != null && (s.entry >= 0 || s.target != null) ? 1 : 0; })
+                mine.sort(java.util.Comparator.<NullRod.Pair>comparingInt(x -> { WS st = ws.get(x); return st != null && (st.entry >= 0 || st.target != null) ? 1 : 0; })
                         .thenComparingDouble(x -> x.body.getWorld().equals(at.getWorld()) ? -x.body.getLocation().distanceSquared(at) : -1e18));
                 for (int i = 0; i < n; i++) rod.removePair(mine.get(i)); // a block they were busy with goes back on the list
                 if (n >= mine.size()) stopJob(me, null);
