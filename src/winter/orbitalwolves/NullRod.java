@@ -1154,6 +1154,11 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
         return other != null && other.owner.equals(p.owner);
     }
 
+    /** The owner hitting their own bot (null-rod.owner-can-hit): it gets hurt, but nobody turns on the owner. */
+    private boolean ownerHit(Pair p, Entity attacker) {
+        return attacker != null && attacker.getUniqueId().equals(p.owner) && cfg().getBoolean("owner-can-hit", true);
+    }
+
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onDamage(EntityDamageEvent e) {
         Entity victim = e.getEntity();
@@ -1188,7 +1193,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             e.setCancelled(true);
             if (e instanceof EntityDamageByEntityEvent by) {
                 Entity attacker = source(by.getDamager());
-                if (!friendly(asBrain, attacker) && attacker instanceof LivingEntity le) {
+                if ((ownerHit(asBrain, attacker) || !friendly(asBrain, attacker)) && attacker instanceof LivingEntity le) {
                     asBrain.body.damage(e.getDamage(), le);
                 }
             }
@@ -1206,6 +1211,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             }
             if (e instanceof EntityDamageByEntityEvent by) {
                 Entity attacker = source(by.getDamager());
+                if (ownerHit(asBody, attacker)) return; // you can hit your own bots - they take it and never fight back
                 if (friendly(asBody, attacker)) { e.setCancelled(true); return; }
                 if (attacker instanceof LivingEntity le) asBody.brain.setTarget(le); // fight back
             }

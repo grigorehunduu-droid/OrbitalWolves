@@ -971,6 +971,7 @@ final class SquadAI implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onOwnerStrike(EntityDamageByEntityEvent e) {
         if (!(e.getDamager() instanceof Player o) || !(e.getEntity() instanceof LivingEntity t)) return;
+        if (rod.isFriendly(o.getUniqueId(), t)) return; // you hit one of your own: the army doesn't turn on it
         ItemStack h = o.getInventory().getItemInMainHand();
         boolean royal = rod.isRoyalRod(h);
         if (!royal && !rod.isRod(h)) return;
