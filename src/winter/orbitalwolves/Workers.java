@@ -113,6 +113,7 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         String lastNote;
         int gatherTicks;
         boolean travel; // not a real job: lets workers dig through natural blocks to reach a spot
+        boolean voidNote;
         // mining with no size limit: search chunk by chunk in rings around the start, closest first
         boolean spiral, chunkOk, ringHadLand;
         int c0x, c0z, ring, ringPos, dx, dz, maxRing = -1; // maxRing -1 = no limit
@@ -406,12 +407,14 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         for (Job j : new ArrayList<>(jobs.values())) {
             j.age++;
             List<NullRod.Pair> crew = byOwner.get(j.owner);
+            if (c().getBoolean("debug-log", true) && j.age % 600 == 1) debugJob(j, crew);
             if (crew == null || crew.isEmpty()) {
                 if (++j.idle > 20 * 60 * 5) stopJob(j.owner, "Job stopped: you have no Worker Nulls left.");
                 continue;
             }
             j.idle = 0;
             if (j.age % 100 == 0) { for (long k : j.chunks) j.world.addPluginChunkTicket((int) (k >> 32), (int) k, plugin); }
+            if (j.paused && j.kind == Kind.BUILD && free(j.owner)) { j.pending.clear(); j.paused = false; }
             if (j.paused && j.age % 100 == 0) {
                 List<ItemStack> left = deposit(j.owner, new ArrayList<>(j.pending), j.kind != Kind.BUILD);
                 j.pending.clear();
@@ -479,6 +482,46 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         }
     }
 
+    /** Every 30 s: what a job is doing, in the server log (to find out why one is stuck). Never item contents. */
+    private void debugJob(Job j, List<NullRod.Pair> crew) {
+        StringBuilder sb = new StringBuilder("[workers] job " + j.kind + " in " + j.world.getName() + ": "
+                + net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(statusLine(j))
+                + " | crew " + (crew == null ? 0 : crew.size()) + ", paused " + j.paused + ", pending " + j.pending.size()
+                + ", linked chests " + chests(j.owner).size() + ", free chest slots " + freeSlots(j.owner));
+        if (j.kind == Kind.BUILD) sb.append(" | phase ").append(j.phase).append(", ord ").append(j.ord).append('/').append(j.order.length)
+                .append(", queue ").append(j.bq.size()).append(", inFlight ").append(j.inFlight).append(", needMats ").append(j.needMats)
+                .append(", waiting ").append(j.waiting.size()).append(", skipped ").append(j.skipped).append(", placed ").append(j.placed)
+                .append(", box ").append(j.x1).append(' ').append(j.y1).append(' ').append(j.z1).append(" -> ")
+                .append(j.x2).append(' ').append(j.y2).append(' ').append(j.z2);
+        plugin.getLogger().info(sb.toString());
+        if (crew == null) return;
+        int shown = 0;
+        for (NullRod.Pair p : crew) {
+            if (shown++ >= 6) break;
+            WS s = ws.get(p);
+            Location l = p.body.getLocation();
+            String what = "idle";
+            if (s != null && j.kind == Kind.BUILD && s.entry >= 0) {
+                Block b = at(j, s.entry);
+                what = "entry " + b.getX() + " " + b.getY() + " " + b.getZ() + " (" + b.getType().name().toLowerCase(Locale.ROOT) + ", "
+                        + Math.round(Math.sqrt(b.getLocation().distanceSquared(l))) + " away)";
+            } else if (s != null && s.target != null) {
+                Block b = s.target;
+                what = "target " + b.getX() + " " + b.getY() + " " + b.getZ() + " (" + Math.round(Math.sqrt(b.getLocation().distanceSquared(l))) + " away)";
+            }
+            plugin.getLogger().info("[workers]   " + p.body.getName() + " at " + l.getBlockX() + " " + l.getBlockY() + " " + l.getBlockZ()
+                    + " in " + l.getWorld().getName() + ": " + what
+                    + (s == null ? "" : ", path " + (s.path == null ? "none" : s.pi + "/" + s.path.size()) + ", fails " + s.fails + ", stuck " + s.stuck));
+        }
+    }
+
+    private int freeSlots(UUID owner) {
+        int n = 0;
+        for (Block b : chests(owner)) if (b.getState(false) instanceof Container con)
+            for (ItemStack it : con.getInventory().getStorageContents()) if (it == null || it.getType().isAir()) n++;
+        return n;
+    }
+
     private void follow(NullRod.Pair p, Player o, int i, int n) {
         if (o == null) return;
         double a = i * Math.PI * 2 / Math.max(1, n) + ticks * 0.004;
@@ -518,6 +561,11 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
     private void store(Job j, List<ItemStack> drops) {
         // builds keep everything in the linked chests, so the workers can count and use it
         List<ItemStack> left = deposit(j.owner, drops, j.kind != Kind.BUILD);
+        if (!left.isEmpty() && j.kind == Kind.BUILD && free(j.owner)) {
+            // free blocks: a build never stops for full chests - what doesn't fit is thrown away
+            if (!j.voidNote) { j.voidNote = true; tell(j.owner, "Your chests are full - with free blocks on, the extra blocks from clearing are thrown away so the build keeps going."); }
+            return;
+        }
         if (!left.isEmpty()) {
             j.pending.addAll(left);
             if (!j.paused) {
