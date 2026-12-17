@@ -521,12 +521,30 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
     private volatile boolean listed;
     private volatile List<String> textAlts = List.of(), ttsAlts = List.of();
     private final Map<String, Integer> thinkModes = new ConcurrentHashMap<>();
+    /** Models that ran out of (free) messages or are gone, and until when to skip them. */
+    private final Map<String, Long> blocked = new ConcurrentHashMap<>();
+
+    private boolean blocked(String m) { return System.currentTimeMillis() < blocked.getOrDefault(m, 0L); }
+
+    /** 429 per day = skip until Google resets (midnight in California); 429 per minute = skip 1 minute; 404 = skip a day. */
+    private void noteBusy(String m, Res r) {
+        long until;
+        if (r.code() == 404 || (r.code() == 429 && r.body().contains("PerDay"))) {
+            java.time.ZoneId la = java.time.ZoneId.of("America/Los_Angeles");
+            until = java.time.ZonedDateTime.now(la).toLocalDate().plusDays(1).atStartOfDay(la).toInstant().toEpochMilli();
+            plugin.getLogger().info("[commander-voice] " + m + (r.code() == 404 ? " is gone" : " used up its free messages for today") + ", skipping it");
+        } else if (r.code() == 429) until = System.currentTimeMillis() + 60_000;
+        else until = System.currentTimeMillis() + 20_000;
+        blocked.put(m, until);
+    }
 
     /** The chosen model first, then the backups (best first), at most 3. */
-    private static List<String> order(String main, List<String> alts) {
+    private List<String> order(String main, List<String> alts) {
         java.util.LinkedHashSet<String> s = new java.util.LinkedHashSet<>();
         if (main != null) s.add(main);
         s.addAll(alts);
+        s.removeIf(this::blocked);
+        if (s.isEmpty()) fail("all Gemini models are out of free messages for today (Google free plan)");
         List<String> out = new ArrayList<>(s);
         return out.size() > 3 ? out.subList(0, 3) : out;
     }
@@ -548,7 +566,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                     double v = version(n);
                     if (n.contains("tts")) tts.put(name, v * 10 + (n.contains("flash") ? 5 : 0) - (n.contains("preview") ? 1 : 0) - (n.contains("lite") ? 2 : 0) - (n.contains("pro") ? 3 : 0));
                     else if (n.contains("flash") && !n.matches(".*(image|live|audio|embed|exp|robotics|computer|thinking|native|aqa|learnlm|gemma).*"))
-                        text.put(name, v * 10 - (n.contains("preview") ? 3 : 0) - (n.contains("lite") ? 1 : 0));
+                        text.put(name, v * 10 - (n.contains("preview") ? 3 : 0) + (n.contains("lite") ? 15 : 0)); // lite = fast answers
                 }
                 textAlts = text.entrySet().stream().sorted(Map.Entry.<String, Double>comparingByValue().reversed()).map(Map.Entry::getKey).limit(4).toList();
                 ttsAlts = tts.entrySet().stream().sorted(Map.Entry.<String, Double>comparingByValue().reversed()).map(Map.Entry::getKey).limit(3).toList();
@@ -602,10 +620,10 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         String used = null;
         for (String m : order(textModel, textAlts)) {
             try { r = thinkCall(k, m, body, gc); }
-            catch (java.net.http.HttpTimeoutException ex) { fail("thinking: " + m + " did not answer in time, trying another model"); r = null; continue; }
+            catch (java.net.http.HttpTimeoutException ex) { blocked.put(m, System.currentTimeMillis() + 120_000); fail("thinking: " + m + " did not answer in time, trying another model"); r = null; continue; }
             if (r.code() == 200) { used = m; break; }
-            if (r.code() == 404) { if (m.equals(textModel)) { badText = true; textModel = null; } continue; }
-            if (busyCode(r.code())) { fail("thinking: " + m + " is busy (" + errText(r) + "), trying another model"); continue; }
+            if (r.code() == 404) { noteBusy(m, r); if (m.equals(textModel)) { badText = true; textModel = null; } continue; }
+            if (busyCode(r.code())) { noteBusy(m, r); fail("thinking: " + m + " is busy (" + errText(r) + "), trying another model"); continue; }
             break;
         }
         if (cfg().getBoolean("log-timing", true)) plugin.getLogger().info("[commander-voice] thought for " + (System.currentTimeMillis() - t0) + " ms" + (used != null ? " (" + used + ")" : ""));
@@ -624,7 +642,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
             gc.remove("thinkingConfig");
             if (THINK[mode] != null) gc.add("thinkingConfig", JsonParser.parseString(THINK[mode]));
             Res r = call(k, BASE + "models/" + m + ":generateContent", body.toString(), timeout);
-            if (r.code() != 400 || THINK[mode] == null || !errText(r).toLowerCase(Locale.ROOT).contains("think")) return r;
+            if (r.code() != 400 || THINK[mode] == null) return r; // a 400 with a thinking setting: try the next way to ask
             thinkModes.put(m, mode + 1);
         }
     }
@@ -677,8 +695,8 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 try { r = call(k, BASE + "models/" + m + ":generateContent", ttsBody(line), timeout); }
                 catch (java.net.http.HttpTimeoutException ex) { fail("speaking: " + m + " did not answer in time"); break; }
                 if (r.code() == 400 && attempt == 0) { altVoiceForm = !altVoiceForm; continue; } // the other way to name the voice
-                if (r.code() == 404) { if (m.equals(ttsModel)) { badTts = true; ttsModel = null; } break; }
-                if (busyCode(r.code())) { fail("speaking: " + m + " is busy (" + errText(r) + ")"); break; }
+                if (r.code() == 404) { noteBusy(m, r); if (m.equals(ttsModel)) { badTts = true; ttsModel = null; } break; }
+                if (busyCode(r.code())) { noteBusy(m, r); fail("speaking: " + m + " is busy (" + errText(r) + ")"); break; }
                 if (r.code() != 200) { fail("speaking: " + errText(r)); return null; }
                 List<short[]> parts = audioParts(JsonParser.parseString(r.body()).getAsJsonObject());
                 if (parts.isEmpty()) { fail("speaking: no audio in the answer"); return null; }
@@ -716,12 +734,13 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 catch (java.net.http.HttpTimeoutException ex) { fail("speaking: " + m + " did not answer in time"); break; }
                 int code = resp.statusCode();
                 if (code != 200) {
-                    String err;
-                    try (var s = resp.body()) { err = errText(new Res(code, String.join("\n", s.toList()))); }
+                    Res er;
+                    try (var s = resp.body()) { er = new Res(code, String.join("\n", s.toList())); }
+                    String err = errText(er);
                     if (code == 400 && attempt == 0) { altVoiceForm = !altVoiceForm; continue; }
-                    if (code == 404) { if (m.equals(ttsModel)) { badTts = true; ttsModel = null; } break; }
+                    if (code == 404) { noteBusy(m, er); if (m.equals(ttsModel)) { badTts = true; ttsModel = null; } break; }
                     fail("speaking: " + m + " " + err);
-                    if (busyCode(code)) break;
+                    if (busyCode(code)) { noteBusy(m, er); break; }
                     return false;
                 }
                 boolean got = false;
@@ -841,7 +860,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 s.sendMessage("§5The Supreme Commander is testing his voice" + (key() == null ? " §c(no Gemini key yet: chat only)" : "") + "§5.");
             }
             case "models" -> {
-                textModel = null; ttsModel = null; thinkModes.clear(); listed = false; badText = false; badTts = false;
+                textModel = null; ttsModel = null; thinkModes.clear(); blocked.clear(); listed = false; badText = false; badTts = false;
                 s.sendMessage("§5It will look for the best Gemini models again on the next line.");
             }
             default -> {

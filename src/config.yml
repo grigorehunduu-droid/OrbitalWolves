@@ -406,7 +406,7 @@ commander-voice:
   voice-timeout-seconds: 20
   min-speech-seconds: 0.5
   max-requests-per-minute: 12 # protects your Gemini quota
-  text-model: gemini-3.8-flash      # thinks (hears you, answers). auto = the newest fast Gemini model your key can use
+  text-model: gemini-3.5-flash-lite # thinks (hears you, answers), ~1 s. Backups are picked automatically. auto = pick by itself
   tts-model: gemini-3.8-flash-tts   # speaks. auto = the newest Gemini speech model. If Google removes one, it picks automatically
   log-timing: true            # log how long each answer took (never what was said)
   voice: Algenib              # Gemini voice (Algenib = gravelly, Charon, Fenrir, Orus, Kore, Puck...)
