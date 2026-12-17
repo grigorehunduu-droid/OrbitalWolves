@@ -1039,6 +1039,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             if (p.brain.isSitting()) p.brain.setSitting(false);
             if (physics()) {
                 // the body is the real thing (walks, falls, gets knocked back); the invisible brain just stays inside it
+                if (legs.unstuck(p)) continue; // was inside a block: stepped out
                 p.brain.teleport(p.body.getLocation());
                 p.brain.setVelocity(new Vector(0, 0, 0));
                 if (p.manual || p.worker) continue; // an AI is steering this one itself
@@ -1123,7 +1124,8 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
             if (asBody.worker && plugin.getConfig().getBoolean("workers.invulnerable", true)) { e.setCancelled(true); return; }
             switch (e.getCause()) {
                 case CRAMMING -> { e.setCancelled(true); return; }
-                case SUFFOCATION, FALL, DROWNING -> { if (!physics()) { e.setCancelled(true); return; } } // real players get these too
+                case SUFFOCATION -> { if (!physics() || !plugin.getConfig().getBoolean("survival.suffocation", false)) { e.setCancelled(true); return; } } // they step out of walls instead
+                case FALL, DROWNING -> { if (!physics()) { e.setCancelled(true); return; } } // real players get these too
                 default -> { }
             }
             if (e instanceof EntityDamageByEntityEvent by) {

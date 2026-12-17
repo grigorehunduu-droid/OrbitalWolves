@@ -40,6 +40,10 @@ final class Legs {
         Location goal, last;
         int pushTick = -1;
         double bestD = Double.MAX_VALUE;
+        Block mining;
+        double prog;
+        int mineT, minedTick = -9, wallT, placeTick = -99, improviseUntil = -1;
+        boolean dig;
     }
 
     private final OrbitalWolves plugin;
@@ -99,9 +103,15 @@ final class Legs {
     }
 
     /** Like a player holding W toward a spot: walk, jump up blocks/walls, swim up, climb ladders. */
-    void steer(NullRod.Pair p, double tx, double ty, double tz, double speed) {
+    void steer(NullRod.Pair p, double tx, double ty, double tz, double speed) { steer(p, tx, ty, tz, speed, false); }
+
+    void steer(NullRod.Pair p, double tx, double ty, double tz, double speed, boolean hop) {
         if (hurt(p)) return;
         Location cur = p.body.getLocation();
+        if (cur.getBlock().getType() == Material.LAVA || p.body.getFireTicks() > 0 && cur.getBlock().getType() == Material.FIRE) { // get out of lava first
+            Location out = safeSpot(cur, 4);
+            if (out != null) { tx = out.getX(); ty = out.getY() + 1; tz = out.getZ(); }
+        }
         double dx = tx - cur.getX(), dz = tz - cur.getZ(), hd = Math.sqrt(dx * dx + dz * dz);
         double sp = Math.min(speed, hd);
         double vx = hd > 1e-3 ? dx / hd * sp : 0, vz = hd > 1e-3 ? dz / hd * sp : 0;
@@ -118,6 +128,11 @@ final class Legs {
             boolean up = ty > cur.getY() + 0.55 && hd < 1.6;
             boolean wall = hd > 0.25 && blocked(cur, dx / hd, dz / hd);
             if (up || wall) { vy = 0.42; if (rod.survival != null) rod.survival.exhaust(p, sp > 0.25 ? 0.2 : 0.05); }
+            else if (hd > 0.25 && danger(cur, dx / hd, dz / hd, ty)) { vx = 0; vz = 0; } // a cliff or lava right in front: stop
+            else if (hop && sp > 0.25 && hd > 5 && cfg().getBoolean("smart.sprint-jump", true) && open(cur.clone().add(0, 2.2, 0).getBlock())) {
+                vy = 0.42; vx *= 1.25; vz *= 1.25; // sprint-jumping is faster, like players do
+                if (rod.survival != null) rod.survival.exhaust(p, 0.2);
+            }
         }
         vel(p, new Vector(vx, vy, vz));
         if (hd > 0.15) face(p, new Vector(dx, 0, dz));
@@ -130,6 +145,209 @@ final class Legs {
         if (ahead.isPassable()) return false;
         return ahead.getRelative(0, 1, 0).isPassable() && ahead.getRelative(0, 2, 0).isPassable()
                 && cur.getBlock().getRelative(0, 2, 0).isPassable();
+    }
+
+    /** Walking on would mean a big fall (4+ blocks, real fall damage) or stepping into lava/fire. */
+    private static boolean danger(Location cur, double ux, double uz, double ty) {
+        Location a = cur.clone().add(ux * 0.7, 0.1, uz * 0.7);
+        Block feet = a.getBlock();
+        Material fm = feet.getType();
+        if (fm == Material.LAVA || fm == Material.FIRE || fm == Material.SOUL_FIRE || fm == Material.MAGMA_BLOCK) return true;
+        Block floor = feet.getRelative(0, -1, 0);
+        if (floor.getType() == Material.LAVA || floor.getType() == Material.MAGMA_BLOCK) return true;
+        if (!feet.isPassable() || !floor.isPassable() || floor.getType() == Material.WATER) return false;
+        if (ty < cur.getY() - 2) return false; // they want to go down there
+        for (int i = 2; i <= 4; i++) {
+            Block b = feet.getRelative(0, -i, 0);
+            if (b.getType() == Material.WATER) return false;
+            if (!b.isPassable()) return false;
+        }
+        return true;
+    }
+
+    // ---------------------------------------------------------------- never stuck in a wall
+
+    static boolean inside(Block b) { return !b.isPassable() && b.getType().isOccluding(); }
+
+    /** Stuck inside a block (falling sand, a bad landing): step out to the closest free spot, like the game pushes players out. */
+    boolean unstuck(NullRod.Pair p) {
+        W s = w(p);
+        if (s.mining != null && s.minedTick < now() - 1) { crack(p, s.mining, 0f); s.mining = null; s.prog = 0; }
+        Location l = p.body.getLocation();
+        if (!inside(l.getBlock()) && !inside(p.body.getEyeLocation().getBlock())) { s.wallT = 0; return false; }
+        if (++s.wallT < 3) return false;
+        s.wallT = 0;
+        s.path = null;
+        Location to = safeSpot(l, 3);
+        if (to == null) to = safeSpot(l, 10);
+        if (to == null) to = l.getWorld().getHighestBlockAt(l).getLocation().add(0.5, 1, 0.5);
+        to.setYaw(l.getYaw());
+        to.setPitch(l.getPitch());
+        p.body.teleport(to);
+        p.body.setVelocity(new Vector());
+        p.brain.teleport(to);
+        return true;
+    }
+
+    /** The closest spot (within r blocks) where a player fits: 2 free blocks and something to stand on. */
+    static Location safeSpot(Location near, int r) {
+        World w = near.getWorld();
+        int bx = near.getBlockX(), by = near.getBlockY(), bz = near.getBlockZ();
+        for (int d = 0; d <= r; d++) {
+            Location best = null;
+            double bd = Double.MAX_VALUE;
+            for (int dx = -d; dx <= d; dx++) for (int dz = -d; dz <= d; dz++) for (int dy = -d; dy <= d; dy++) {
+                if (Math.max(Math.abs(dx), Math.max(Math.abs(dz), Math.abs(dy))) != d) continue;
+                int x = bx + dx, y = by + dy, z = bz + dz;
+                if (y <= w.getMinHeight() || y >= w.getMaxHeight() - 2 || !w.isChunkLoaded(x >> 4, z >> 4)) continue;
+                Block feet = w.getBlockAt(x, y, z);
+                if (feet.getType() == Material.LAVA || !open(feet) || !open(feet.getRelative(0, 1, 0)) || !standable(w, x, y, z)) continue;
+                double dist = dx * dx + dz * dz + dy * dy * 1.5 - (dy > 0 ? 0.2 : 0);
+                if (dist < bd) { bd = dist; best = new Location(w, x + 0.5, y, z + 0.5); }
+            }
+            if (best != null) return best;
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------------------- doing what a player would: dig, bridge, pillar
+
+    private static final org.bukkit.inventory.ItemStack PICK = pick();
+    private static org.bukkit.inventory.ItemStack pick() {
+        org.bukkit.inventory.ItemStack it = new org.bukkit.inventory.ItemStack(Material.NETHERITE_PICKAXE);
+        it.addUnsafeEnchantment(org.bukkit.enchantments.Enchantment.EFFICIENCY, 5);
+        return it;
+    }
+
+    static boolean breakable(Block b) {
+        Material m = b.getType();
+        if (m.isAir() || b.isLiquid() || b.isPassable()) return false;
+        float h = m.getHardness();
+        if (h < 0 || h >= 50) return false;
+        return !(b.getState() instanceof org.bukkit.block.TileState);
+    }
+
+    /** Mine a block like a player with an Efficiency V netherite pickaxe: swings, cracks, then it breaks. true = broken. */
+    boolean mine(NullRod.Pair p, Block b) {
+        W s = w(p);
+        s.minedTick = now();
+        if (!b.equals(s.mining)) { if (s.mining != null) crack(p, s.mining, 0f); s.mining = b; s.prog = 0; s.mineT = 0; }
+        face(p, b.getLocation().add(0.5, 0.5, 0.5).toVector().subtract(p.body.getEyeLocation().toVector()));
+        float h = b.getType().getHardness();
+        double speed;
+        try { speed = b.getDestroySpeed(PICK, true); } catch (Throwable e) { speed = 35; }
+        boolean harvest = !b.getBlockData().requiresCorrectToolForDrops() || b.isPreferredTool(PICK);
+        s.prog += h <= 0 ? 1 : speed / h / (harvest ? 30.0 : 100.0) * cfg().getDouble("smart.dig-speed", 1.0);
+        if (s.mineT++ % 4 == 0) {
+            p.body.swingMainHand();
+            b.getWorld().playSound(b.getLocation().add(0.5, 0.5, 0.5), b.getBlockData().getSoundGroup().getHitSound(), 0.3f, 0.6f);
+        }
+        if (s.prog < 1) { crack(p, b, (float) Math.min(0.99, s.prog)); return false; }
+        crack(p, b, 0f);
+        s.mining = null;
+        s.prog = 0;
+        b.breakNaturally(PICK, true);
+        if (rod.survival != null) rod.survival.exhaust(p, 0.005);
+        return true;
+    }
+
+    private static void crack(NullRod.Pair p, Block b, float prog) {
+        if (b == null) return;
+        Location l = b.getLocation();
+        for (Player pl : b.getWorld().getPlayers()) if (pl.getLocation().distanceSquared(l) < 48 * 48) pl.sendBlockDamage(l, prog, p.body.getEntityId());
+    }
+
+    /** Something solid within 3 blocks under this spot. */
+    private static boolean grounded(Location l) {
+        Block b = l.getBlock();
+        for (int i = 0; i <= 3; i++) { Block x = b.getRelative(0, -i, 0); if (!x.isPassable() || x.getType() == Material.WATER) return true; }
+        return false;
+    }
+
+    /** Put a block (from their inventory) at a spot. */
+    boolean place(NullRod.Pair p, Block at) {
+        W s = w(p);
+        if (now() - s.placeTick < 4) return false;
+        if (!(at.isEmpty() || at.getType() == Material.WATER || at.isReplaceable())) return false;
+        if (!p.body.getBoundingBox().overlaps(at.getBoundingBox().expand(0.01)) || at.getY() < p.body.getLocation().getY() - 0.5) {
+            if (rod.survival != null && !rod.survival.take(p, "block")) return false;
+            Material m = at.getWorld().getEnvironment() == World.Environment.NETHER ? Material.NETHERRACK : Material.COBBLESTONE;
+            at.setType(m);
+            p.body.swingMainHand();
+            at.getWorld().playSound(at.getLocation(), org.bukkit.Sound.BLOCK_STONE_PLACE, 1f, 0.8f);
+            s.placeTick = now();
+            return true;
+        }
+        return false;
+    }
+
+    /** Jump and put a block under the feet (pillar up). */
+    boolean pillar(NullRod.Pair p) {
+        if (!p.body.isOnGround()) return true;
+        Location l = p.body.getLocation();
+        Block feet = l.getBlock();
+        if (!open(feet.getRelative(0, 2, 0))) return false;
+        if (rod.survival != null && !rod.survival.has(p, "block")) return false;
+        vel(p, new Vector(0, 0.42, 0));
+        p.body.setRotation(l.getYaw(), 90f);
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            if (!p.body.isValid() || !open(feet) || p.body.getLocation().getY() < feet.getY() + 1.0) return;
+            w(p).placeTick = -99;
+            place(p, feet);
+        }, 5L);
+        return true;
+    }
+
+    /**
+     * No path: do what a player would. Higher up = pillar; a gap = bridge over it; a wall = jump it or (only when
+     * allowed, e.g. chasing an enemy) mine through it. true = doing something.
+     */
+    boolean improvise(NullRod.Pair p, Location goal, boolean dig, double speed) {
+        if (!cfg().getBoolean("smart.build-and-dig", true)) return false;
+        if (!grounded(goal)) return false; // you are flying / in the air: don't build towers into the sky
+        Location cur = p.body.getLocation();
+        World w = cur.getWorld();
+        Vector to = goal.toVector().subtract(cur.toVector());
+        double dy = to.getY();
+        Vector flat = to.clone().setY(0);
+        double hd = flat.length();
+        int bx = cur.getBlockX(), fy = (int) Math.floor(cur.getY() + 0.01), bz = cur.getBlockZ();
+        if (dy > 1.5 && hd < 2.5) { // they are up there
+            if (pillar(p)) return true;
+            Block ceiling = w.getBlockAt(bx, fy + 2, bz);
+            if (dig && breakable(ceiling)) { brake(p); mine(p, ceiling); return true; }
+            return false;
+        }
+        if (hd < 0.7) {
+            if (dy < -1.5 && dig) { Block below = w.getBlockAt(bx, fy - 1, bz); if (breakable(below)) { brake(p); mine(p, below); return true; } }
+            return false;
+        }
+        int sx = 0, sz = 0;
+        if (Math.abs(flat.getX()) >= Math.abs(flat.getZ())) sx = flat.getX() > 0 ? 1 : -1; else sz = flat.getZ() > 0 ? 1 : -1;
+        Block f = w.getBlockAt(bx + sx, fy, bz + sz), h = f.getRelative(0, 1, 0);
+        boolean fOpen = open(f), hOpen = open(h);
+        if (fOpen && hOpen) {
+            Block floor = f.getRelative(0, -1, 0);
+            if (floor.isPassable() && floor.getType() != Material.WATER && floor.getRelative(0, -1, 0).isPassable() && dy > -2) { // a gap: bridge it
+                brake(p);
+                face(p, floor.getLocation().add(0.5, 0.5, 0.5).toVector().subtract(p.body.getEyeLocation().toVector()));
+                double ex = cur.getX() - bx - 0.5, ez = cur.getZ() - bz - 0.5;
+                if (Math.abs(sx != 0 ? ex - sx * 0.25 : ez - sz * 0.25) > 0.2) steer(p, bx + 0.5 + sx * 0.25, fy, bz + 0.5 + sz * 0.25, 0.1); // edge of the block, sneaking
+                return place(p, floor) || true;
+            }
+            steer(p, f.getX() + 0.5, fy, f.getZ() + 0.5, speed);
+            return true;
+        }
+        if (!fOpen && hOpen && open(f.getRelative(0, 2, 0)) && open(w.getBlockAt(bx, fy + 2, bz))) { // a step: jump up
+            steer(p, f.getX() + 0.5, fy + 1, f.getZ() + 0.5, speed);
+            return true;
+        }
+        if (!dig) return false;
+        Block b = !hOpen ? h : f; // head height first, like players
+        if (!breakable(b)) return false;
+        brake(p);
+        mine(p, b);
+        return true;
     }
 
     /** Stop like a player letting go of W. */
@@ -292,14 +510,17 @@ final class Legs {
         }
         double d = hd + Math.abs(cur.getY() - ny);
         if (d < s.bestD - 0.05) { s.bestD = d; s.stuck = 0; }
-        else if (++s.stuck > 40) { s.path = null; s.fails++; return true; } // not getting closer: look for another way
+        else if (++s.stuck > 40) { s.path = null; s.fails++; s.improviseUntil = now() + 20; return true; } // not getting closer: look for another way
         steer(p, nx, ny, nz, speed);
         return false;
     }
 
     /** Walk (with a path) to within radius of a point. true = there. */
-    boolean walkTo(NullRod.Pair p, Location point, double radius, double speed) {
+    boolean walkTo(NullRod.Pair p, Location point, double radius, double speed) { return walkTo(p, point, radius, speed, false); }
+
+    boolean walkTo(NullRod.Pair p, Location point, double radius, double speed, boolean dig) {
         W s = w(p);
+        s.dig = dig;
         Location cur = p.body.getLocation();
         if (!cur.getWorld().equals(point.getWorld())) return false;
         double dx = point.getX() - cur.getX(), dz = point.getZ() - cur.getZ();
@@ -309,6 +530,10 @@ final class Legs {
             return true;
         }
         if (s.goal == null || !s.goal.getWorld().equals(point.getWorld()) || s.goal.distanceSquared(point) > 4) { s.goal = point.clone(); s.path = null; s.fails = 0; }
+        if (s.path == null && s.improviseUntil > now()) { // no way found a moment ago: keep working on it (pillar, bridge, dig)
+            if (!improvise(p, point, dig, speed)) steer(p, point.getX(), point.getY(), point.getZ(), speed);
+            return false;
+        }
         if (s.path == null) {
             // short and clear: just walk straight (cheap)
             if (dx * dx + dz * dz < 64 && Math.abs(point.getY() - cur.getY()) < 1.5 && clearLine(cur, point)) {
@@ -319,7 +544,12 @@ final class Legs {
             int fy = (int) Math.floor(cur.getY() + 0.01);
             s.path = search(cur.getWorld(), cur.getBlockX(), fy, cur.getBlockZ(), near(point, radius), null, cfg().getInt("path-max-nodes", 2000));
             s.pi = 0; s.age = 0; s.stuck = 0; s.bestD = Double.MAX_VALUE;
-            if (s.path == null) { s.fails++; steer(p, point.getX(), point.getY(), point.getZ(), speed); return false; }
+            if (s.path == null) {
+                s.fails++;
+                s.improviseUntil = now() + 20;
+                if (!improvise(p, point, dig, speed)) steer(p, point.getX(), point.getY(), point.getZ(), speed);
+                return false;
+            }
         }
         follow(p, s, speed);
         return false;
@@ -354,10 +584,16 @@ final class Legs {
         }
         if (d < 14 && Math.abs(tl.getY() - me.getY()) < 1.6 && p.body.hasLineOfSight(t) && clearLine(me, tl)) {
             w(p).path = null;
-            steer(p, tl.getX(), tl.getY(), tl.getZ(), sp);
+            // aim where they are going, not where they are
+            Vector lead = t.getVelocity().clone().setY(0).multiply(Math.min(8, d * 0.6));
+            Location aim = tl.clone().add(lead);
+            if (!clearLine(me, aim)) aim = tl;
+            steer(p, aim.getX(), tl.getY(), aim.getZ(), sp, d > 6);
             return;
         }
-        walkTo(p, tl, Math.max(1.2, stop), sp);
+        W s = w(p);
+        walkTo(p, tl, Math.max(1.2, stop), sp, cfg().getBoolean("smart.dig-when-chasing", true));
+        if (s.fails >= 4 && d > 10 && d < 40 && rod.survival != null && rod.survival.take(p, "pearl")) { throwPearl(p, tl); s.fails = 0; s.path = null; }
     }
 
     /** No fight: stay with the owner. Far away: run; very far: pearl (if it has one), else come back like a pet. */

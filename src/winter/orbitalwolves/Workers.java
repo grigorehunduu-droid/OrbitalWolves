@@ -800,7 +800,9 @@ final class Workers implements Listener, CommandExecutor, TabCompleter {
         Vector look = t != null ? ref.toVector() : point.toVector().add(new Vector(0, 1.6, 0));
         if (!w.equals(ref.getWorld()) || cur.distanceSquared(ref) > 80 * 80) { // very far: teleport like before
             Location to = findStand(ref.getWorld(), ref, t, point, radius, 5);
-            pearlTo(p, to != null ? to : ref.clone(), look);
+            if (to == null) to = Legs.safeSpot(ref, 12); // never into the stone around the ore
+            if (to == null) to = ref.getWorld().getHighestBlockAt(ref).getLocation().add(0.5, 1, 0.5);
+            pearlTo(p, to, look);
             s.path = null;
             return false;
         }

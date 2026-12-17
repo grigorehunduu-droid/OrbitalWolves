@@ -347,7 +347,8 @@ final class SquadAI implements Listener {
         }
         if (tp && (d > 28 || Math.abs(slot.getY() - me.getY()) > 12)) {
             Location g = SupremeAI.ground(slot.clone(), slot.getY());
-            if (!SupremeAI.free(g)) g = slot.clone();
+            Location safe = Legs.safeSpot(SupremeAI.free(g) ? g : slot, 6); // never inside a wall
+            if (safe != null) g = safe; else if (!SupremeAI.free(g)) g = slot.clone();
             SupremeAI.face(g, face);
             p.body.teleport(g);
             p.body.getWorld().spawnParticle(Particle.PORTAL, g.clone().add(0, 1, 0), 15, 0.3, 0.8, 0.3, 0.3);

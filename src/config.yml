@@ -320,6 +320,12 @@ survival:
   move-speed: 1.0          # 1.0 = a real player's speed
   path-max-nodes: 2000
   path-searches-per-tick: 6
+  suffocation: false       # false = bots never choke in walls; they step out of blocks right away
+  smart:
+    build-and-dig: true    # no way through? pillar up, bridge gaps, jump steps
+    dig-when-chasing: true # chasing an enemy they mine through walls like a player (never when just following you)
+    dig-speed: 1.0         # 1.0 = an Efficiency V netherite pickaxe
+    sprint-jump: true
   hunger: true             # food bar: they get hungry, eat food, heal when full, starve when empty
   limited-items: true      # pearls, golden apples, rockets, cobwebs, blocks and food run out...
   restock-distance: 8      # ...and get refilled when they come back near you (not in a fight)
