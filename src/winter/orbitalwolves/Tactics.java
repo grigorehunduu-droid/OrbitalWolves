@@ -147,6 +147,7 @@ final class Tactics implements Listener {
         catch (Throwable ex) { try { me.playEffect(org.bukkit.EntityEffect.valueOf("TOTEM_RESURRECT")); } catch (Throwable ignored) { } }
         me.getWorld().playSound(me.getLocation(), Sound.ITEM_TOTEM_USE, 1f, 1f);
         me.getWorld().spawnParticle(Particle.TOTEM_OF_UNDYING, me.getLocation().add(0, 1, 0), 60, 0.4, 0.8, 0.4, 0.5);
+        if (rod.voice != null) rod.voice.event(p, "totem");
     }
 
     /** The enemy pearls away: the Commander pearls right after them. */

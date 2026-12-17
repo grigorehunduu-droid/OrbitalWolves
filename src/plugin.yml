@@ -3,6 +3,7 @@ version: 1.0.0
 main: winter.orbitalwolves.OrbitalWolves
 api-version: '26.2'
 depend: [OrbitalPlus]
+softdepend: [voicechat]
 description: Gives OrbitalPlus wolves armor, invisibility, strength and speed.
 commands:
   ptrap:
@@ -55,6 +56,11 @@ commands:
     description: Null Assassin pack (give, kill <player>, status, stop)
     usage: /nassassin kill <player>
     aliases: [nassassins, nas, nullassassin]
+    permission: orbitalwolves.nullrod
+  commandervoice:
+    description: The talking NULL Commander (Gemini + Simple Voice Chat)
+    usage: /commandervoice [status|test|models]
+    aliases: [cvoice]
     permission: orbitalwolves.nullrod
 permissions:
   orbitalwolves.worker:

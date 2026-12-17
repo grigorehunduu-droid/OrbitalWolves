@@ -74,6 +74,14 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         });
         nullRod.guards = new RealmGuards(this, nullRod);
         nullRod.tactics = new Tactics(this, nullRod);
+        if (getServer().getPluginManager().getPlugin("voicechat") != null) {
+            try { // loaded by name, so the plugin still works on servers without Simple Voice Chat
+                nullRod.voice = (Voice) Class.forName("winter.orbitalwolves.CommanderVoice")
+                        .getDeclaredConstructor(OrbitalWolves.class, NullRod.class).newInstance(this, nullRod);
+            } catch (Throwable t) { getLogger().warning("Talking Commander is off: " + t); }
+        }
+        if (nullRod.voice == null && getCommand("commandervoice") != null)
+            getCommand("commandervoice").setExecutor((s, c, l, a) -> { s.sendMessage("§cThe talking Commander needs Simple Voice Chat on the server."); return true; });
         getServer().getPluginManager().registerEvents(nullRod.guards, this);
         var rgd = getCommand("realmguard");
         if (rgd != null) { rgd.setExecutor(nullRod.guards); rgd.setTabCompleter(nullRod.guards); }
@@ -195,7 +203,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
     public void onDisable() {
         if (weapons != null) weapons.cleanup();
         if (workers != null) workers.cleanup();
-        if (nullRod != null) { if (nullRod.guards != null) nullRod.guards.shutdown(); nullRod.legs.cleanupWater(); if (nullRod.tactics != null) nullRod.tactics.clearWebs(true); nullRod.supremeAI.cleanup(); nullRod.dismiss(null); }
+        if (nullRod != null) { if (nullRod.guards != null) nullRod.guards.shutdown(); nullRod.legs.cleanupWater(); if (nullRod.tactics != null) nullRod.tactics.clearWebs(true); if (nullRod.voice != null) nullRod.voice.shutdown(); nullRod.supremeAI.cleanup(); nullRod.dismiss(null); }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)

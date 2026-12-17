@@ -40,3 +40,9 @@ jar --create --file OrbitalWolves-1.0.0.jar -C build .
 
 Or grab the ready jar from **Releases**, drop it in `plugins/` and restart.
 Made for **Paper 26.2**.
+
+## Talking Commander (optional)
+
+With [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) on the server, Commanders talk. Players speak to a Commander in proximity voice chat (or type `commander ...` near it); Google Gemini understands them and the Commander answers out loud with a Gemini voice. Its owner can give orders by voice (follow, stay, guard, stop fighting, attack <player>).
+
+Put your own Gemini API key in `plugins/OrbitalWolves/gemini-key.txt` (the plugin creates the file). `/commandervoice` shows the status, `/commandervoice test` makes a Commander speak. Note: what players say near a Commander is sent to Google Gemini.

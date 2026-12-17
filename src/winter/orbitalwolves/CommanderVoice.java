@@ -1,0 +1,702 @@
+package winter.orbitalwolves;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import de.maxhenkel.voicechat.api.BukkitVoicechatService;
+import de.maxhenkel.voicechat.api.VoicechatApi;
+import de.maxhenkel.voicechat.api.VoicechatConnection;
+import de.maxhenkel.voicechat.api.VoicechatPlugin;
+import de.maxhenkel.voicechat.api.VoicechatServerApi;
+import de.maxhenkel.voicechat.api.audiochannel.AudioPlayer;
+import de.maxhenkel.voicechat.api.audiochannel.EntityAudioChannel;
+import de.maxhenkel.voicechat.api.events.EventRegistration;
+import de.maxhenkel.voicechat.api.events.MicrophonePacketEvent;
+import de.maxhenkel.voicechat.api.events.VoicechatServerStartedEvent;
+import de.maxhenkel.voicechat.api.opus.OpusDecoder;
+import io.papermc.paper.event.player.AsyncChatEvent;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.entity.LivingEntity;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+
+/**
+ * The talking NULL Commander. Players near a Commander talk to it with Simple Voice Chat (or type "commander ..."
+ * in chat); Gemini hears them and answers, and the answer is spoken out loud from the Commander with a Gemini voice
+ * (proximity voice, so only people near it hear it) and shown in chat. Its owner can give orders by voice.
+ * The Gemini API key lives in plugins/OrbitalWolves/gemini-key.txt (never in the config or on GitHub).
+ */
+final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandExecutor, TabCompleter {
+
+    private static final String BASE = "https://generativelanguage.googleapis.com/v1beta/";
+    private static final String CATEGORY = "null_commander";
+
+    private final OrbitalWolves plugin;
+    private final NullRod rod;
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+    private volatile VoicechatServerApi api;
+
+    /** What a player is saying right now (48 kHz samples), filled on the voice chat thread. */
+    private static final class Ear { OpusDecoder dec; final short[] buf = new short[48000 * 12]; int n; long last; }
+    private final Map<UUID, Ear> ears = new ConcurrentHashMap<>();
+    private final Set<UUID> listening = ConcurrentHashMap.newKeySet(); // players close to a Commander
+
+    private static final class Mouth { EntityAudioChannel ch; AudioPlayer player; }
+    private final Map<UUID, Mouth> mouths = new HashMap<>();              // commander body -> its voice
+    private final Map<UUID, Deque<String>> history = new HashMap<>();     // commander body -> last lines
+    private final Map<UUID, LivingEntity> lastTarget = new HashMap<>();
+    private final Map<String, Long> eventCd = new HashMap<>();
+    private final Map<UUID, Long> talkedTo = new ConcurrentHashMap<>();   // player -> when the Commander last answered them
+    private final Set<UUID> busy = ConcurrentHashMap.newKeySet();
+    private final Deque<Long> calls = new ArrayDeque<>();
+    private volatile String textModel, ttsModel, lastError;
+    private volatile boolean noThinking = true, altVoiceForm;
+    private final File keyFile, cacheDir;
+    private long keyStamp = -1;
+    private String key;
+    private int ticks;
+
+    CommanderVoice(OrbitalWolves plugin, NullRod rod) {
+        this.plugin = plugin;
+        this.rod = rod;
+        keyFile = new File(plugin.getDataFolder(), "gemini-key.txt");
+        cacheDir = new File(plugin.getDataFolder(), "voice-cache");
+        cacheDir.mkdirs();
+        if (!keyFile.exists()) {
+            try {
+                Files.writeString(keyFile.toPath(), "# Paste your Gemini API key on the line below (from https://aistudio.google.com/apikey), save, done.\n"
+                        + "# No restart needed. Keep this file private: anyone with the key can use your Gemini account.\n", StandardCharsets.UTF_8);
+            } catch (Exception ignored) { }
+        }
+        BukkitVoicechatService svc = Bukkit.getServicesManager().load(BukkitVoicechatService.class);
+        if (svc != null) svc.registerPlugin(this);
+        else plugin.getLogger().warning("[commander-voice] Simple Voice Chat service not found: the Commander can only talk in chat.");
+        Bukkit.getPluginManager().registerEvents(this, plugin);
+        var cmd = plugin.getCommand("commandervoice");
+        if (cmd != null) { cmd.setExecutor(this); cmd.setTabCompleter(this); }
+        Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 20L, 5L);
+    }
+
+    private ConfigurationSection cfg() {
+        ConfigurationSection c = plugin.getConfig().getConfigurationSection("commander-voice");
+        return c != null ? c : plugin.getConfig().createSection("commander-voice");
+    }
+
+    private boolean on() { return cfg().getBoolean("enabled", true); }
+
+    /** The key from gemini-key.txt (first line that is not a # comment), or the GEMINI_API_KEY environment variable. */
+    private synchronized String key() {
+        if (keyFile.lastModified() != keyStamp) {
+            keyStamp = keyFile.lastModified();
+            key = null;
+            try {
+                for (String l : Files.readAllLines(keyFile.toPath(), StandardCharsets.UTF_8)) {
+                    String s = l.trim();
+                    if (!s.isEmpty() && !s.startsWith("#")) { key = s; break; }
+                }
+            } catch (Exception ignored) { }
+        }
+        if (key != null) return key;
+        String env = System.getenv("GEMINI_API_KEY");
+        return env == null || env.isBlank() ? null : env.trim();
+    }
+
+    // ================================================================ Simple Voice Chat
+
+    @Override public String getPluginId() { return "orbitalwolves_commander"; }
+
+    @Override public void initialize(VoicechatApi a) { if (a instanceof VoicechatServerApi s) setApi(s); }
+
+    @Override public void registerEvents(EventRegistration r) {
+        r.registerEvent(VoicechatServerStartedEvent.class, e -> setApi(e.getVoicechat()));
+        r.registerEvent(MicrophonePacketEvent.class, this::onMic);
+    }
+
+    private void setApi(VoicechatServerApi s) {
+        if (s == null || api == s) return;
+        api = s;
+        try {
+            s.registerVolumeCategory(s.volumeCategoryBuilder().setId(CATEGORY).setName("NULL Commander")
+                    .setDescription("The voice of the NULL Commander").build());
+        } catch (Throwable ignored) { }
+    }
+
+    /** Voice chat thread: collect what players near a Commander say. */
+    private void onMic(MicrophonePacketEvent e) {
+        if (api == null) setApi(e.getVoicechat());
+        VoicechatConnection c = e.getSenderConnection();
+        if (c == null || c.getPlayer() == null) return;
+        UUID id = c.getPlayer().getUuid();
+        if (!listening.contains(id)) return;
+        byte[] data = e.getPacket().getOpusEncodedData();
+        if (data == null || data.length == 0) return;
+        Ear ear = ears.computeIfAbsent(id, k -> new Ear());
+        synchronized (ear) {
+            if (ear.dec == null || ear.dec.isClosed()) ear.dec = e.getVoicechat().createDecoder();
+            short[] s = ear.dec.decode(data);
+            int k = Math.min(ear.buf.length - ear.n, s.length);
+            System.arraycopy(s, 0, ear.buf, ear.n, k);
+            ear.n += k;
+            ear.last = System.currentTimeMillis();
+        }
+    }
+
+    // ================================================================ every 5 ticks
+
+    private List<NullRod.Pair> commanders() {
+        List<NullRod.Pair> out = new ArrayList<>();
+        for (NullRod.Pair p : rod.pairs()) if (p.commander && p.body.isValid() && !p.body.isDead()) out.add(p);
+        return out;
+    }
+
+    private NullRod.Pair nearest(Player pl, double radius) {
+        NullRod.Pair best = null;
+        double bd = radius * radius;
+        for (NullRod.Pair p : commanders()) {
+            if (!p.body.getWorld().equals(pl.getWorld())) continue;
+            double d = p.body.getLocation().distanceSquared(pl.getLocation());
+            if (d <= bd) { bd = d; best = p; }
+        }
+        return best;
+    }
+
+    private void tick() {
+        ticks++;
+        List<NullRod.Pair> cmds = commanders();
+        // who the Commanders can hear
+        Set<UUID> near = new HashSet<>();
+        if (on() && cfg().getBoolean("listen", true) && key() != null && !cmds.isEmpty()) {
+            double r = cfg().getDouble("hear-radius", 12), r2 = r * r;
+            for (Player pl : Bukkit.getOnlinePlayers())
+                for (NullRod.Pair c : cmds)
+                    if (c.body.getWorld().equals(pl.getWorld()) && c.body.getLocation().distanceSquared(pl.getLocation()) <= r2) { near.add(pl.getUniqueId()); break; }
+        }
+        listening.retainAll(near);
+        listening.addAll(near);
+        // someone finished talking (a short silence)
+        long now = System.currentTimeMillis(), gap = cfg().getLong("silence-ms", 700);
+        for (var en : ears.entrySet()) {
+            Ear ear = en.getValue();
+            short[] pcm = null;
+            synchronized (ear) {
+                if (ear.n > 0 && (now - ear.last > gap || ear.n >= ear.buf.length)) {
+                    pcm = Arrays.copyOf(ear.buf, ear.n);
+                    ear.n = 0;
+                    if (ear.dec != null) ear.dec.resetState();
+                }
+            }
+            if (pcm != null) heard(en.getKey(), pcm);
+        }
+        // battle events
+        if (ticks % 2 == 0) {
+            Set<UUID> alive = new HashSet<>();
+            for (NullRod.Pair c : cmds) {
+                UUID id = c.body.getUniqueId();
+                alive.add(id);
+                LivingEntity t = c.brain.getTarget();
+                if (t != null && (!t.isValid() || t.isDead())) t = null;
+                if (!lastTarget.containsKey(id)) { lastTarget.put(id, t); event(c, "summon"); continue; }
+                LivingEntity old = lastTarget.get(id);
+                if (t != null && old == null) event(c, "fight");
+                else if (old != null && t != old && old.isDead()) event(c, "kill");
+                lastTarget.put(id, t);
+            }
+            lastTarget.keySet().retainAll(alive);
+            history.keySet().retainAll(alive);
+            for (var it = mouths.entrySet().iterator(); it.hasNext(); ) {
+                var en = it.next();
+                if (alive.contains(en.getKey())) continue;
+                if (en.getValue().player != null) try { en.getValue().player.stopPlaying(); } catch (Throwable ignored) { }
+                it.remove();
+            }
+        }
+    }
+
+    /** A player near a Commander said something. */
+    private void heard(UUID id, short[] pcm48) {
+        if (pcm48.length < 48000 * cfg().getDouble("min-speech-seconds", 0.5)) return;
+        Player pl = Bukkit.getPlayer(id);
+        if (pl == null) return;
+        NullRod.Pair c = nearest(pl, cfg().getDouble("hear-radius", 12));
+        if (c == null) return;
+        ask(c, pl, null, wav16k(pcm48));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onChat(AsyncChatEvent e) {
+        if (!on() || !cfg().getBoolean("chat", true)) return;
+        String msg = PlainTextComponentSerializer.plainText().serialize(e.message());
+        UUID id = e.getPlayer().getUniqueId();
+        boolean named = Pattern.compile("\\b(commander|comandant\\w*|comandante|captain|capitan\\w*|null)\\b", Pattern.CASE_INSENSITIVE).matcher(msg).find();
+        boolean talking = System.currentTimeMillis() - talkedTo.getOrDefault(id, 0L) < 30_000;
+        if (!named && !talking) return;
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            Player pl = Bukkit.getPlayer(id);
+            if (pl == null) return;
+            NullRod.Pair c = nearest(pl, cfg().getDouble("chat-radius", 24));
+            if (c != null) ask(c, pl, msg, null);
+        });
+    }
+
+    // ================================================================ thinking and talking
+
+    private synchronized boolean rate() {
+        long now = System.currentTimeMillis();
+        while (!calls.isEmpty() && now - calls.peekFirst() > 60_000) calls.pollFirst();
+        if (calls.size() >= cfg().getInt("max-requests-per-minute", 12)) return false;
+        calls.addLast(now);
+        return true;
+    }
+
+    private String persona(NullRod.Pair c, Player speaker) {
+        String owner = Bukkit.getOfflinePlayer(c.owner).getName();
+        if (owner == null) owner = "your master";
+        int army = 0;
+        for (NullRod.Pair p : rod.pairs()) if (p.owner.equals(c.owner) && !p.worker && p.body.isValid()) army++;
+        LivingEntity t = c.brain.getTarget();
+        String fight = t == null || t.isDead() ? "nobody" : t instanceof Player tp ? tp.getName() : t.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
+        World w = c.body.getWorld();
+        String where = switch (w.getEnvironment()) { case NETHER -> "Nether"; case THE_END -> "End"; default -> "Overworld"; };
+        long time = w.getTime();
+        String role = c.realm != null ? "the Captain of the NULL guards of a realm" : "the Commander of " + owner + "'s NULL army";
+        String tpl = cfg().getString("persona", "You are {role} on the Minecraft server Winter Wonderland. NULLs are faceless soldiers with black skin, "
+                + "scrambled names and netherite armor. You are cold, calm, loyal to {owner} and a little eerie; you talk like a battle-hardened commander. "
+                + "Your replies are spoken out loud: 1 or 2 short sentences, at most 25 words, no emojis, no *actions*. "
+                + "Answer in the language the speaker used (often Romanian or English). Never say you are an AI.");
+        return tpl.replace("{role}", role).replace("{owner}", owner)
+                + "\nRight now: health " + Math.round(c.body.getHealth()) + "/" + Math.round(SupremeAI.maxHp(c)) + ", fighting " + fight + ", "
+                + army + " NULLs in the army, in the " + where + ", " + (time > 12500 && time < 23500 ? "night" : "day") + "."
+                + "\nThe speaker is " + speaker.getName() + (speaker.getUniqueId().equals(c.owner) ? ", your master." : ", not your master (you don't take orders from them).");
+    }
+
+    /** Send what the player said (audio or text) to Gemini; speak the answer. */
+    private void ask(NullRod.Pair c, Player pl, String text, byte[] wav) {
+        String k = key();
+        if (!on() || k == null) return;
+        UUID cid = c.body.getUniqueId();
+        if (!busy.add(cid)) return;
+        if (!rate()) { busy.remove(cid); return; }
+        String sys = persona(c, pl);
+        List<String> hist = new ArrayList<>(history.getOrDefault(cid, new ArrayDeque<>()));
+        boolean master = pl.getUniqueId().equals(c.owner);
+        String speaker = pl.getName();
+        UUID pid = pl.getUniqueId();
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            try {
+                JsonObject r = think(k, sys, hist, speaker, text, wav);
+                if (r == null) return;
+                String heard = str(r, "heard"), reply = str(r, "reply").trim(), order = str(r, "order"), target = str(r, "target");
+                if (reply.isEmpty()) return; // they weren't talking to the Commander
+                short[] audio = cfg().getBoolean("speak", true) && api != null ? speech(k, reply) : null;
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    if (!c.body.isValid()) return;
+                    Deque<String> h = history.computeIfAbsent(cid, x -> new ArrayDeque<>());
+                    h.addLast(speaker + ": " + (heard.isBlank() ? (text != null ? text : "(said something)") : heard));
+                    h.addLast("You: " + reply);
+                    while (h.size() > 12) h.pollFirst();
+                    talkedTo.put(pid, System.currentTimeMillis());
+                    say(c, reply, audio);
+                    Player p = Bukkit.getPlayer(pid);
+                    if (master && p != null && cfg().getBoolean("voice-orders", true)) obey(p, order, target);
+                });
+            } catch (Exception ex) {
+                fail(ex.getMessage());
+            } finally {
+                busy.remove(cid);
+            }
+        });
+    }
+
+    private void obey(Player o, String order, String target) {
+        if (order == null) return;
+        switch (order.toLowerCase(Locale.ROOT)) {
+            case "follow", "stay", "guard", "calm" -> rod.squad.order(o, new String[]{order.toLowerCase(Locale.ROOT)});
+            case "attack" -> {
+                if (target == null || target.isBlank()) return;
+                Player v = Bukkit.getPlayerExact(target);
+                if (v == null) for (Player x : Bukkit.getOnlinePlayers()) if (x.getName().toLowerCase(Locale.ROOT).startsWith(target.toLowerCase(Locale.ROOT).replace(" ", ""))) { v = x; break; }
+                if (v != null && !v.equals(o)) rod.squad.order(o, new String[]{"attack", v.getName()});
+            }
+            default -> { }
+        }
+    }
+
+    /** A battle line (summon, fight, kill, totem, test): saved voice files, so each line costs Gemini only once. */
+    @Override
+    public void event(NullRod.Pair c, String kind) {
+        if (!on() || !cfg().getBoolean("battle-lines", true) || c == null || !c.body.isValid()) return;
+        String ck = c.body.getUniqueId() + ":" + kind;
+        long now = System.currentTimeMillis(), cd = cfg().getLong("line-cooldown-seconds." + kind, kind.equals("fight") ? 25 : 10) * 1000L;
+        if (now < eventCd.getOrDefault(ck, 0L)) return;
+        eventCd.put(ck, now + cd);
+        List<String> lines = cfg().getStringList("lines." + kind);
+        if (lines.isEmpty()) return;
+        String line = lines.get(ThreadLocalRandom.current().nextInt(lines.size()));
+        String k = key();
+        File f = cacheFile(line);
+        if (f.exists() || k == null || api == null) {
+            short[] pcm = f.exists() ? readPcm(f) : null;
+            say(c, line, pcm);
+            return;
+        }
+        if (!rate()) { say(c, line, null); return; }
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            short[] pcm = null;
+            try { pcm = speech(k, line); if (pcm != null) writePcm(f, pcm); }
+            catch (Exception ex) { fail(ex.getMessage()); }
+            short[] out = pcm;
+            Bukkit.getScheduler().runTask(plugin, () -> say(c, line, out));
+        });
+    }
+
+    /** Show the line in chat to people near, and play the voice from the Commander. */
+    private void say(NullRod.Pair c, String text, short[] pcm) {
+        if (!c.body.isValid()) return;
+        String name = cfg().getString(c.realm != null ? "captain-name" : "name", c.realm != null ? "NULL Captain" : "NULL Commander");
+        double r = cfg().getDouble("subtitle-radius", 32);
+        Location at = c.body.getLocation();
+        for (Player pl : at.getWorld().getPlayers())
+            if (pl.getLocation().distanceSquared(at) <= r * r) pl.sendMessage("§8[§5" + name + "§8] §f" + text);
+        if (pcm == null || api == null) return;
+        VoicechatServerApi a = api;
+        try {
+            Mouth m = mouths.computeIfAbsent(c.body.getUniqueId(), x -> new Mouth());
+            if (m.ch == null) {
+                m.ch = a.createEntityAudioChannel(UUID.randomUUID(), a.fromEntity(c.body));
+                if (m.ch == null) return;
+                m.ch.setDistance((float) cfg().getDouble("voice-distance", 32));
+                m.ch.setCategory(CATEGORY);
+            }
+            if (m.player != null && m.player.isPlaying()) m.player.stopPlaying();
+            double vol = cfg().getDouble("volume", 1.0);
+            short[] out = pcm;
+            if (vol != 1.0) {
+                out = new short[pcm.length];
+                for (int i = 0; i < pcm.length; i++) out[i] = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, Math.round(pcm[i] * vol)));
+            }
+            m.player = a.createAudioPlayer(m.ch, a.createEncoder(), out);
+            m.player.startPlaying();
+        } catch (Throwable ex) {
+            fail("voice playback: " + ex);
+        }
+    }
+
+    // ================================================================ Gemini
+
+    private record Res(int code, String body) { }
+
+    private Res call(String k, String url, String json) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(45)).header("x-goog-api-key", k);
+        b = json == null ? b.GET() : b.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json));
+        HttpResponse<String> r = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+        return new Res(r.statusCode(), r.body());
+    }
+
+    private static String errText(Res r) {
+        try {
+            JsonObject o = JsonParser.parseString(r.body()).getAsJsonObject();
+            if (o.has("error")) return r.code() + " " + o.getAsJsonObject("error").get("message").getAsString();
+        } catch (Exception ignored) { }
+        return "HTTP " + r.code();
+    }
+
+    private void fail(String msg) {
+        lastError = msg == null ? "unknown error" : msg.length() > 220 ? msg.substring(0, 220) : msg;
+        plugin.getLogger().warning("[commander-voice] " + lastError);
+    }
+
+    private static double version(String name) {
+        Matcher m = Pattern.compile("gemini-(\\d+(?:\\.\\d+)?)").matcher(name);
+        return m.find() ? Double.parseDouble(m.group(1)) : 0;
+    }
+
+    /** Ask Google which models this key can use and pick a fast text model and a speech model. */
+    private synchronized void pickModels(String k) throws Exception {
+        String ct = cfg().getString("text-model", "auto"), cs = cfg().getString("tts-model", "auto");
+        if (!"auto".equalsIgnoreCase(ct)) textModel = ct;
+        if (!"auto".equalsIgnoreCase(cs)) ttsModel = cs;
+        if (textModel != null && ttsModel != null) return;
+        Res r = call(k, BASE + "models?pageSize=1000", null);
+        if (r.code() != 200) throw new IllegalStateException("could not list Gemini models: " + errText(r));
+        String bestText = null, bestTts = null;
+        double st = -1e9, ss = -1e9;
+        for (JsonElement e : JsonParser.parseString(r.body()).getAsJsonObject().getAsJsonArray("models")) {
+            JsonObject m = e.getAsJsonObject();
+            String name = m.get("name").getAsString().replace("models/", "");
+            boolean gen = false;
+            if (m.has("supportedGenerationMethods")) for (JsonElement x : m.getAsJsonArray("supportedGenerationMethods")) if (x.getAsString().equals("generateContent")) gen = true;
+            if (!gen || !name.startsWith("gemini")) continue;
+            String n = name.toLowerCase(Locale.ROOT);
+            double v = version(n);
+            if (n.contains("tts")) {
+                double s = v * 10 + (n.contains("flash") ? 5 : 0) - (n.contains("preview") ? 1 : 0) - (n.contains("lite") ? 2 : 0) - (n.contains("pro") ? 3 : 0);
+                if (s > ss) { ss = s; bestTts = name; }
+            } else if (n.contains("flash") && !n.matches(".*(image|live|audio|embed|exp|robotics|computer|thinking|native|aqa|learnlm|gemma).*")) {
+                double s = v * 10 - (n.contains("preview") ? 3 : 0) - (n.contains("lite") ? 1 : 0);
+                if (s > st) { st = s; bestText = name; }
+            }
+        }
+        if (textModel == null) textModel = bestText;
+        if (ttsModel == null) ttsModel = bestTts;
+        if (textModel == null) throw new IllegalStateException("no Gemini text model found for this key");
+        plugin.getLogger().info("[commander-voice] using " + textModel + " to think and " + ttsModel + " to speak");
+    }
+
+    private JsonObject think(String k, String sys, List<String> hist, String speaker, String text, byte[] wav) throws Exception {
+        pickModels(k);
+        StringBuilder prompt = new StringBuilder();
+        if (!hist.isEmpty()) prompt.append("Conversation so far:\n").append(String.join("\n", hist)).append("\n\n");
+        if (wav != null) prompt.append(speaker).append(" is speaking near you (the audio). ");
+        else prompt.append(speaker).append(" wrote in chat: \"").append(text).append("\"\n");
+        prompt.append("Fill in: heard = what ").append(speaker).append(" said, written out. reply = your spoken answer. "
+                + "If it is silence, noise, music, or people talking to each other and not to you, reply must be an empty string. "
+                + "order = an order for your army if they gave one (follow / stay / guard / calm = stop fighting / attack, "
+                + "with target = the player to attack), otherwise none.");
+        JsonObject body = new JsonObject();
+        JsonObject si = new JsonObject();
+        si.add("parts", arr(part("text", sys)));
+        body.add("system_instruction", si);
+        JsonArray parts = new JsonArray();
+        if (wav != null) {
+            JsonObject inline = new JsonObject();
+            inline.addProperty("mime_type", "audio/wav");
+            inline.addProperty("data", Base64.getEncoder().encodeToString(wav));
+            JsonObject p = new JsonObject();
+            p.add("inline_data", inline);
+            parts.add(p);
+        }
+        parts.add(part("text", prompt.toString()));
+        JsonObject content = new JsonObject();
+        content.addProperty("role", "user");
+        content.add("parts", parts);
+        body.add("contents", arr(content));
+        JsonObject gc = new JsonObject();
+        gc.addProperty("temperature", cfg().getDouble("temperature", 0.9));
+        gc.addProperty("maxOutputTokens", 400);
+        gc.addProperty("responseMimeType", "application/json");
+        gc.add("responseSchema", JsonParser.parseString("{\"type\":\"OBJECT\",\"properties\":{\"heard\":{\"type\":\"STRING\"},\"reply\":{\"type\":\"STRING\"},"
+                + "\"order\":{\"type\":\"STRING\",\"enum\":[\"none\",\"follow\",\"stay\",\"guard\",\"calm\",\"attack\"]},\"target\":{\"type\":\"STRING\"}},"
+                + "\"required\":[\"heard\",\"reply\",\"order\"]}"));
+        if (noThinking) gc.add("thinkingConfig", JsonParser.parseString("{\"thinkingBudget\":0}"));
+        body.add("generationConfig", gc);
+        Res r = call(k, BASE + "models/" + textModel + ":generateContent", body.toString());
+        if (r.code() == 400 && noThinking) { // this model doesn't take that setting: ask again without it
+            noThinking = false;
+            gc.remove("thinkingConfig");
+            r = call(k, BASE + "models/" + textModel + ":generateContent", body.toString());
+        }
+        if (r.code() == 404) { textModel = null; ttsModel = null; }
+        if (r.code() != 200) { fail("thinking: " + errText(r)); return null; }
+        String out = texts(r.body()).trim();
+        if (out.startsWith("```")) out = out.replaceAll("^```(json)?", "").replaceAll("```$", "").trim();
+        try { return JsonParser.parseString(out).getAsJsonObject(); }
+        catch (Exception ex) { JsonObject o = new JsonObject(); o.addProperty("reply", out.length() > 200 ? "" : out); return o; }
+    }
+
+    /** Text -> 48 kHz voice samples, or null. */
+    private short[] speech(String k, String line) throws Exception {
+        pickModels(k);
+        if (ttsModel == null) return null;
+        String style = cfg().getString("voice-style", "Say in a cold, deep, calm commanding voice:");
+        String voice = cfg().getString("voice", "Algenib");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            JsonObject body = new JsonObject();
+            JsonObject c = new JsonObject();
+            c.add("parts", arr(part("text", style + " " + line)));
+            body.add("contents", arr(c));
+            JsonObject gc = new JsonObject();
+            JsonArray mods = new JsonArray();
+            mods.add("AUDIO");
+            gc.add("responseModalities", mods);
+            gc.add("speechConfig", JsonParser.parseString(altVoiceForm
+                    ? "{\"voiceConfig\":{\"voice\":\"" + voice + "\"}}"
+                    : "{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":\"" + voice + "\"}}}"));
+            body.add("generationConfig", gc);
+            Res r = call(k, BASE + "models/" + ttsModel + ":generateContent", body.toString());
+            if (r.code() == 400 && attempt == 0) { altVoiceForm = !altVoiceForm; continue; } // the other way to name the voice
+            if (r.code() == 404) ttsModel = null;
+            if (r.code() != 200) { fail("speaking: " + errText(r)); return null; }
+            JsonObject o = JsonParser.parseString(r.body()).getAsJsonObject();
+            for (JsonElement ce : o.getAsJsonArray("candidates")) {
+                JsonObject cont = ce.getAsJsonObject().getAsJsonObject("content");
+                if (cont == null || !cont.has("parts")) continue;
+                for (JsonElement pe : cont.getAsJsonArray("parts")) {
+                    JsonObject p = pe.getAsJsonObject();
+                    JsonObject in = p.has("inlineData") ? p.getAsJsonObject("inlineData") : p.has("inline_data") ? p.getAsJsonObject("inline_data") : null;
+                    if (in == null || !in.has("data")) continue;
+                    String mime = in.has("mimeType") ? in.get("mimeType").getAsString() : in.has("mime_type") ? in.get("mime_type").getAsString() : "";
+                    Matcher rm = Pattern.compile("rate=(\\d+)").matcher(mime);
+                    int rate = rm.find() ? Integer.parseInt(rm.group(1)) : 24000;
+                    return to48k(Base64.getDecoder().decode(in.get("data").getAsString()), rate);
+                }
+            }
+            fail("speaking: no audio in the answer");
+            return null;
+        }
+        return null;
+    }
+
+    private static JsonObject part(String k, String v) { JsonObject o = new JsonObject(); o.addProperty(k, v); return o; }
+    private static JsonArray arr(JsonElement e) { JsonArray a = new JsonArray(); a.add(e); return a; }
+
+    private static String str(JsonObject o, String k) {
+        return o.has(k) && o.get(k).isJsonPrimitive() ? o.get(k).getAsString() : "";
+    }
+
+    private static String texts(String body) {
+        StringBuilder sb = new StringBuilder();
+        JsonObject o = JsonParser.parseString(body).getAsJsonObject();
+        if (!o.has("candidates")) return "";
+        JsonObject c = o.getAsJsonArray("candidates").get(0).getAsJsonObject().getAsJsonObject("content");
+        if (c == null || !c.has("parts")) return "";
+        for (JsonElement p : c.getAsJsonArray("parts")) {
+            JsonObject po = p.getAsJsonObject();
+            if (po.has("thought") && po.get("thought").getAsBoolean()) continue;
+            if (po.has("text")) sb.append(po.get("text").getAsString());
+        }
+        return sb.toString();
+    }
+
+    // ================================================================ audio helpers
+
+    /** 16-bit little-endian PCM at any rate -> 48 kHz samples (linear). */
+    private static short[] to48k(byte[] le, int rate) {
+        int n = le.length / 2;
+        short[] in = new short[n];
+        for (int i = 0; i < n; i++) in[i] = (short) ((le[2 * i] & 0xFF) | (le[2 * i + 1] << 8));
+        if (rate == 48000) return in;
+        int m = (int) ((long) n * 48000 / rate);
+        short[] out = new short[m];
+        for (int i = 0; i < m; i++) {
+            double src = (double) i * rate / 48000;
+            int a = (int) src;
+            double f = src - a;
+            int b = Math.min(n - 1, a + 1);
+            out[i] = (short) Math.round(in[Math.min(a, n - 1)] * (1 - f) + in[b] * f);
+        }
+        return out;
+    }
+
+    /** 48 kHz voice -> a small 16 kHz WAV file for Gemini. */
+    private static byte[] wav16k(short[] pcm48) {
+        int n = pcm48.length / 3;
+        ByteArrayOutputStream b = new ByteArrayOutputStream(44 + n * 2);
+        int data = n * 2;
+        writeStr(b, "RIFF"); writeInt(b, 36 + data); writeStr(b, "WAVE"); writeStr(b, "fmt ");
+        writeInt(b, 16); writeShort(b, 1); writeShort(b, 1); writeInt(b, 16000); writeInt(b, 32000); writeShort(b, 2); writeShort(b, 16);
+        writeStr(b, "data"); writeInt(b, data);
+        for (int i = 0; i < n; i++) writeShort(b, (pcm48[3 * i] + pcm48[3 * i + 1] + pcm48[3 * i + 2]) / 3);
+        return b.toByteArray();
+    }
+
+    private static void writeStr(ByteArrayOutputStream b, String s) { b.writeBytes(s.getBytes(StandardCharsets.US_ASCII)); }
+    private static void writeInt(ByteArrayOutputStream b, int v) { b.write(v); b.write(v >> 8); b.write(v >> 16); b.write(v >> 24); }
+    private static void writeShort(ByteArrayOutputStream b, int v) { b.write(v); b.write(v >> 8); }
+
+    private File cacheFile(String line) {
+        try {
+            byte[] h = MessageDigest.getInstance("SHA-1").digest((cfg().getString("voice", "Algenib") + "|" + cfg().getString("voice-style", "") + "|" + line).getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 10; i++) sb.append(String.format("%02x", h[i]));
+            return new File(cacheDir, sb + ".pcm");
+        } catch (Exception e) { return new File(cacheDir, Integer.toHexString(line.hashCode()) + ".pcm"); }
+    }
+
+    private static void writePcm(File f, short[] pcm) {
+        try (DataOutputStream o = new DataOutputStream(new java.io.BufferedOutputStream(new FileOutputStream(f)))) {
+            o.writeInt(pcm.length);
+            for (short s : pcm) o.writeShort(s);
+        } catch (Exception ignored) { }
+    }
+
+    private static short[] readPcm(File f) {
+        try (DataInputStream in = new DataInputStream(new java.io.BufferedInputStream(new FileInputStream(f)))) {
+            short[] s = new short[in.readInt()];
+            for (int i = 0; i < s.length; i++) s[i] = in.readShort();
+            return s;
+        } catch (Exception e) { return null; }
+    }
+
+    // ================================================================ /commandervoice
+
+    @Override
+    public boolean onCommand(CommandSender s, Command cmd, String label, String[] a) {
+        String sub = a.length == 0 ? "status" : a[0].toLowerCase(Locale.ROOT);
+        switch (sub) {
+            case "test" -> {
+                NullRod.Pair c = s instanceof Player pl ? nearest(pl, 64) : null;
+                if (c == null) { List<NullRod.Pair> all = commanders(); c = all.isEmpty() ? null : all.get(0); }
+                if (c == null) { s.sendMessage("§cNo Commander alive. Summon a Null army with a Commander first."); return true; }
+                eventCd.remove(c.body.getUniqueId() + ":test");
+                event(c, "test");
+                s.sendMessage("§5The Commander is testing its voice" + (key() == null ? " §c(no Gemini key yet: chat only)" : "") + "§5.");
+            }
+            case "models" -> {
+                textModel = null; ttsModel = null; noThinking = true;
+                s.sendMessage("§5It will look for the best Gemini models again on the next line.");
+            }
+            default -> {
+                s.sendMessage("§5Talking Commander: " + (on() ? "§aon" : "§coff (commander-voice.enabled)"));
+                s.sendMessage("§7Gemini key: " + (key() != null ? "§afound" : "§cmissing §7- paste it in plugins/OrbitalWolves/gemini-key.txt"));
+                s.sendMessage("§7Voice chat: " + (api != null ? "§aconnected" : "§cnot connected (chat only)") + " §7· listening to §f" + listening.size() + "§7 player(s)");
+                s.sendMessage("§7Models: §f" + (textModel == null ? "auto" : textModel) + "§7 / §f" + (ttsModel == null ? "auto" : ttsModel));
+                if (lastError != null) s.sendMessage("§7Last problem: §c" + lastError);
+                s.sendMessage("§7/commandervoice test §8- §7say a test line · §7/commandervoice models §8- §7pick models again");
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender s, Command c, String l, String[] a) {
+        return a.length == 1 ? List.of("status", "test", "models") : List.of();
+    }
+
+    @Override
+    public void shutdown() {
+        for (Mouth m : mouths.values()) if (m.player != null) try { m.player.stopPlaying(); } catch (Throwable ignored) { }
+        mouths.clear();
+        listening.clear();
+    }
+}

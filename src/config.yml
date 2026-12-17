@@ -383,6 +383,41 @@ commander-ai:
   leap-power: 1.1        # wind charge leap height (1.1 = about 6 blocks)
   max-smash-bonus: 16    # most extra mace damage from falling
 
+# The talking Commander: Simple Voice Chat + Google Gemini. Talk to a Commander in proximity voice chat
+# (or type "commander ..." in chat near it) and it answers out loud. Its owner can give orders by voice:
+# "follow me", "stay here", "guard", "stop fighting", "attack <player>".
+# The Gemini API key goes in plugins/OrbitalWolves/gemini-key.txt (not here). Check with /commandervoice.
+# Privacy: what players say near a Commander is sent to Google Gemini to be understood.
+commander-voice:
+  enabled: true
+  listen: true                # hear players in voice chat (false = only chat messages)
+  chat: true                  # answer chat messages that say "commander" (or right after it talked to you)
+  speak: true                 # answer out loud (false = only in chat)
+  voice-orders: true          # its owner can give the army orders by talking
+  battle-lines: true          # short lines when summoned, starting a fight, killing, popping a totem
+  hear-radius: 12             # how close you must be for it to hear you
+  chat-radius: 24
+  voice-distance: 32          # how far its voice carries
+  subtitle-radius: 32         # who sees its words in chat
+  volume: 1.0
+  silence-ms: 700             # this much quiet = you finished talking
+  min-speech-seconds: 0.5
+  max-requests-per-minute: 12 # protects your Gemini quota
+  text-model: auto            # auto = the newest fast Gemini model your key can use
+  tts-model: auto             # auto = the newest Gemini speech model
+  voice: Algenib              # Gemini voice (Algenib = gravelly, Charon, Fenrir, Orus, Kore, Puck...)
+  voice-style: "Say in a cold, deep, calm commanding voice:"
+  temperature: 0.9
+  name: NULL Commander
+  captain-name: NULL Captain
+  # persona: "You are {role} ... (write your own; {role} and {owner} are filled in)"
+  lines:
+    summon: ["The NULL answers.", "Legion, form up.", "We are NULL. We obey."]
+    fight: ["Engage.", "Target acquired. Bring them down.", "NULL, attack!", "Leave nothing standing."]
+    kill: ["Target eliminated.", "Another one falls.", "Clean. Regroup."]
+    totem: ["You cannot kill what was never alive.", "Not today.", "Is that all you have?"]
+    test: ["Commander online. Voice systems ready."]
+
 # Realm Guards: NULL soldiers that patrol a kingdom/empire/region/city from the Realms map (/realmguard <realm> <count>).
 # They kill people of realms at war with theirs (/realm war <a> <b>), hostile mobs, and anyone who hits them.
 realm-guards:

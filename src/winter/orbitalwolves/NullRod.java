@@ -106,6 +106,7 @@ final class NullRod implements Listener, CommandExecutor, TabCompleter {
     Survival survival;
     RealmGuards guards;
     Tactics tactics;
+    Voice voice; // the talking Commander (null without Simple Voice Chat)
     private final NamespacedKey totemKey;
     private int ticks;
     private final Map<UUID, Pair> byBrain = new HashMap<>();
