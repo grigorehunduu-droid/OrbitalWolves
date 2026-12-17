@@ -95,15 +95,23 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
     /** How we ask the model to think as little as possible (fast answers). Models differ: try each in turn. */
     private static final String[] THINK = {"{\"thinkingLevel\":\"minimal\"}", "{\"thinkingBudget\":0}", "{\"thinkingLevel\":\"low\"}", null};
     private volatile boolean badText, badTts; // the chosen model is gone (404): pick automatically instead
-    private final File keyFile, cacheDir;
-    private long keyStamp = -1;
-    private String key;
+    private final File keyFile, groqFile, cacheDir;
+    private long keyStamp = -1, groqStamp = -1;
+    private String key, groqKey;
     private int ticks;
 
     CommanderVoice(OrbitalWolves plugin, NullRod rod) {
         this.plugin = plugin;
         this.rod = rod;
         keyFile = new File(plugin.getDataFolder(), "gemini-key.txt");
+        groqFile = new File(plugin.getDataFolder(), "groq-key.txt");
+        if (!groqFile.exists()) {
+            try {
+                Files.writeString(groqFile.toPath(), "# Paste your Groq API key on the line below (from https://console.groq.com/keys), save, done.\n"
+                        + "# With it the Supreme Commander hears and thinks with Groq (fast, free); Gemini only makes his voice.\n"
+                        + "# No restart needed. Keep this file private.\n", StandardCharsets.UTF_8);
+            } catch (Exception ignored) { }
+        }
         cacheDir = new File(plugin.getDataFolder(), "voice-cache");
         cacheDir.mkdirs();
         if (!keyFile.exists()) {
@@ -142,6 +150,25 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         }
         if (key != null) return key;
         String env = System.getenv("GEMINI_API_KEY");
+        return env == null || env.isBlank() ? null : env.trim();
+    }
+
+    /** The key from groq-key.txt, or the GROQ_API_KEY environment variable. */
+    private synchronized String groqKey() {
+        if (!cfg().getBoolean("use-groq", true)) return null;
+        if (groqFile.lastModified() != groqStamp) {
+            groqStamp = groqFile.lastModified();
+            groqKey = null;
+            groqList = null;
+            try {
+                for (String l : Files.readAllLines(groqFile.toPath(), StandardCharsets.UTF_8)) {
+                    String s = l.trim();
+                    if (!s.isEmpty() && !s.startsWith("#")) { groqKey = s; break; }
+                }
+            } catch (Exception ignored) { }
+        }
+        if (groqKey != null) return groqKey;
+        String env = System.getenv("GROQ_API_KEY");
         return env == null || env.isBlank() ? null : env.trim();
     }
 
@@ -209,7 +236,7 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         List<NullRod.Pair> cmds = commanders();
         // who the Commanders can hear
         Set<UUID> near = new HashSet<>();
-        if (on() && cfg().getBoolean("listen", true) && key() != null && !cmds.isEmpty()) {
+        if (on() && cfg().getBoolean("listen", true) && (key() != null || groqKey() != null) && !cmds.isEmpty()) {
             double r = cfg().getDouble("hear-radius", 12), r2 = r * r;
             for (Player pl : Bukkit.getOnlinePlayers())
                 for (NullRod.Pair c : cmds)
@@ -322,9 +349,11 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
 
     /** Send what the player said (audio or text) to Gemini; speak the answer. */
     private void ask(NullRod.Pair c, Player pl, String text, byte[] wav) {
-        String k = key();
-        if (!on() || k == null) return;
+        String k = key(), gk = groqKey();
+        if (!on() || (k == null && gk == null)) return;
         UUID cid = c.body.getUniqueId();
+        List<String> players = new ArrayList<>();
+        for (Player x : Bukkit.getOnlinePlayers()) players.add(x.getName());
         if (!busy.add(cid)) return;
         if (!rate()) { busy.remove(cid); return; }
         String sys = persona(c, pl);
@@ -336,11 +365,12 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 net.kyori.adventure.text.format.NamedTextColor.DARK_PURPLE));
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
             try {
-                JsonObject r = think(k, sys, hist, speaker, text, wav);
+                JsonObject r = gk != null ? groqThink(gk, sys, hist, speaker, text, wav, players) : null;
+                if (r == null && k != null) { r = think(k, sys, hist, speaker, text, wav); if (r != null) lastBrain = "Gemini " + textModel; }
                 if (r == null) return;
                 String heard = str(r, "heard"), reply = str(r, "reply").trim(), order = str(r, "order"), target = str(r, "target");
                 if (reply.isEmpty()) return; // they weren't talking to the Commander
-                Feed feed = cfg().getBoolean("speak", true) && api != null ? new Feed() : null;
+                Feed feed = cfg().getBoolean("speak", true) && api != null && k != null ? new Feed() : null;
                 Bukkit.getScheduler().runTask(plugin, () -> {
                     if (!c.body.isValid()) return;
                     Deque<String> h = history.computeIfAbsent(cid, x -> new ArrayDeque<>());
@@ -484,6 +514,152 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
         } catch (Throwable ex) {
             fail("voice playback: " + ex);
         }
+    }
+
+    // ================================================================ Groq (hearing + thinking, fast and free)
+
+    private static final String GROQ = "https://api.groq.com/openai/v1/";
+    /** Best first. Only the ones this key can use are tried. */
+    private static final List<String> GROQ_THINK = List.of("openai/gpt-oss-120b", "llama-3.3-70b-versatile",
+            "meta-llama/llama-4-maverick-17b-128e-instruct", "moonshotai/kimi-k2-instruct", "openai/gpt-oss-20b", "llama-3.1-8b-instant");
+    private volatile List<String> groqList; // models this Groq key can use
+    private volatile String lastBrain;
+
+    private Res groqCall(String gk, String path, String type, byte[] body, int timeoutSec) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(GROQ + path)).timeout(Duration.ofSeconds(timeoutSec)).header("Authorization", "Bearer " + gk);
+        b = body == null ? b.GET() : b.header("Content-Type", type).POST(HttpRequest.BodyPublishers.ofByteArray(body));
+        HttpResponse<String> r = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+        return new Res(r.statusCode(), r.body());
+    }
+
+    private synchronized List<String> groqModels(String gk) {
+        if (groqList != null) return groqList;
+        try {
+            Res r = groqCall(gk, "models", null, null, 15);
+            if (r.code() != 200) { fail("groq: could not list models: " + errText(r)); return List.of(); }
+            List<String> out = new ArrayList<>();
+            for (JsonElement e : JsonParser.parseString(r.body()).getAsJsonObject().getAsJsonArray("data")) {
+                JsonObject m = e.getAsJsonObject();
+                if (m.has("active") && !m.get("active").getAsBoolean()) continue;
+                out.add(m.get("id").getAsString());
+            }
+            groqList = out;
+            plugin.getLogger().info("[commander-voice] Groq key works: " + out.size() + " models");
+            return out;
+        } catch (Exception ex) { fail("groq: " + ex.getMessage()); return List.of(); }
+    }
+
+    /** The models to try, best first, without the ones that are resting (rate limit). */
+    private List<String> groqOrder(String gk, String cfgKey, List<String> preferred, boolean hear) {
+        List<String> have = groqModels(gk);
+        java.util.LinkedHashSet<String> s = new java.util.LinkedHashSet<>();
+        String c = cfg().getString(cfgKey, "auto");
+        if (!"auto".equalsIgnoreCase(c)) s.add(c);
+        for (String m : preferred) if (have.isEmpty() || have.contains(m)) s.add(m);
+        for (String m : have) {
+            String n = m.toLowerCase(Locale.ROOT);
+            boolean w = n.contains("whisper");
+            if (hear == w && !n.matches(".*(guard|tts|playai|orpheus|compound|distil|prompt).*")) s.add(m);
+        }
+        s.removeIf(m -> blocked("groq:" + m));
+        List<String> out = new ArrayList<>(s);
+        return out.size() > 3 ? out.subList(0, 3) : out;
+    }
+
+    private void groqBusy(String m, Res r) {
+        long until = System.currentTimeMillis() + (r.code() == 429 ? (r.body().toLowerCase(Locale.ROOT).contains("per day") ? 3_600_000 : 60_000)
+                : r.code() == 404 || r.body().contains("decommissioned") || r.body().contains("model_not_found") ? 86_400_000 : 20_000);
+        blocked.put("groq:" + m, until);
+    }
+
+    private static final Pattern GHOST = Pattern.compile("(?i)(thanks? (you )?for watching|subscribe|abona|vizionare|subtitr|amara\\.org|www\\.|\\.com)");
+
+    /** Speech -> text with Whisper on Groq. "" = nothing said, null = it failed. */
+    private String groqHear(String gk, byte[] wav, String hint) throws Exception {
+        for (String m : groqOrder(gk, "groq-hear-model", List.of("whisper-large-v3", "whisper-large-v3-turbo"), true)) {
+            String bd = "----nullcmd" + System.nanoTime();
+            ByteArrayOutputStream o = new ByteArrayOutputStream();
+            for (String[] kv : new String[][]{{"model", m}, {"response_format", "verbose_json"}, {"temperature", "0"}, {"prompt", hint}}) {
+                o.write(("--" + bd + "\r\nContent-Disposition: form-data; name=\"" + kv[0] + "\"\r\n\r\n" + kv[1] + "\r\n").getBytes(StandardCharsets.UTF_8));
+            }
+            o.write(("--" + bd + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            o.write(wav);
+            o.write(("\r\n--" + bd + "--\r\n").getBytes(StandardCharsets.UTF_8));
+            Res r;
+            try { r = groqCall(gk, "audio/transcriptions", "multipart/form-data; boundary=" + bd, o.toByteArray(), 10); }
+            catch (java.net.http.HttpTimeoutException ex) { blocked.put("groq:" + m, System.currentTimeMillis() + 120_000); fail("groq hearing: " + m + " too slow"); continue; }
+            if (r.code() != 200) { groqBusy(m, r); fail("groq hearing: " + m + " " + errText(r)); continue; }
+            JsonObject j = JsonParser.parseString(r.body()).getAsJsonObject();
+            String txt = str(j, "text").trim();
+            if (j.has("segments") && j.get("segments").isJsonArray()) { // drop parts that were only noise
+                StringBuilder sb = new StringBuilder();
+                for (JsonElement se : j.getAsJsonArray("segments")) {
+                    JsonObject sg = se.getAsJsonObject();
+                    double ns = sg.has("no_speech_prob") ? sg.get("no_speech_prob").getAsDouble() : 0;
+                    double lp = sg.has("avg_logprob") ? sg.get("avg_logprob").getAsDouble() : 0;
+                    if (ns > 0.6 || lp < -1.2) continue;
+                    sb.append(str(sg, "text"));
+                }
+                txt = sb.toString().trim();
+            }
+            if (GHOST.matcher(txt).find() && txt.length() < 60) txt = "";
+            return txt;
+        }
+        return null;
+    }
+
+    /** Groq: hear (Whisper) + think (fast open model). null = Groq failed (Gemini can try). */
+    private JsonObject groqThink(String gk, String sys, List<String> hist, String speaker, String text, byte[] wav, List<String> players) throws Exception {
+        long t0 = System.currentTimeMillis();
+        String heard = text;
+        if (wav != null) {
+            heard = groqHear(gk, wav, "Minecraft. Supreme Commander, NULL, comandant. " + String.join(", ", players) + ".");
+            if (heard == null) return null;
+            if (heard.isBlank()) { JsonObject o = new JsonObject(); o.addProperty("reply", ""); return o; }
+        }
+        long t1 = System.currentTimeMillis();
+        StringBuilder p = new StringBuilder();
+        if (!hist.isEmpty()) p.append("Conversation so far:\n").append(String.join("\n", hist)).append("\n\n");
+        p.append("Players online: ").append(String.join(", ", players)).append("\n");
+        if (wav != null) p.append(speaker).append(" said out loud (heard through a microphone, may have small mistakes): \"").append(heard).append("\"\n");
+        else p.append(speaker).append(" wrote in chat: \"").append(heard).append("\"\n");
+        p.append("Answer with a JSON object only: {\"reply\": your spoken answer, \"order\": \"none\" | \"follow\" | \"stay\" | \"guard\" | \"calm\" | \"attack\", \"target\": player name or \"\"}. "
+                + "If they are not talking to you (talking to someone else, noise, random words), reply must be \"\". "
+                + "order: attack = hunt a player down and kill them (target = that player's exact name from the list), "
+                + "calm = stop / call off the hunt, follow / stay / guard = orders for the NULL army; otherwise none. "
+                + "Orders can be in any language (for example Romanian: omoara-l = attack, opreste-te = calm, urmeaza-ma = follow, stai = stay, pazeste = guard).");
+        for (String m : groqOrder(gk, "groq-think-model", GROQ_THINK, false)) {
+            for (int tries = 0; tries < 2; tries++) {
+                JsonObject body = new JsonObject();
+                body.addProperty("model", m);
+                JsonArray msgs = new JsonArray();
+                JsonObject s1 = new JsonObject(); s1.addProperty("role", "system"); s1.addProperty("content", sys); msgs.add(s1);
+                JsonObject u = new JsonObject(); u.addProperty("role", "user"); u.addProperty("content", p.toString()); msgs.add(u);
+                body.add("messages", msgs);
+                body.addProperty("temperature", cfg().getDouble("temperature", 0.9));
+                body.addProperty("max_completion_tokens", 600);
+                if (tries == 0) body.add("response_format", JsonParser.parseString("{\"type\":\"json_object\"}"));
+                if (m.contains("gpt-oss")) body.addProperty("reasoning_effort", "low");
+                if (m.contains("qwen")) body.addProperty("reasoning_format", "hidden");
+                Res r;
+                try { r = groqCall(gk, "chat/completions", "application/json", body.toString().getBytes(StandardCharsets.UTF_8), cfg().getInt("think-timeout-seconds", 10)); }
+                catch (java.net.http.HttpTimeoutException ex) { blocked.put("groq:" + m, System.currentTimeMillis() + 120_000); fail("groq thinking: " + m + " too slow"); break; }
+                if (r.code() == 400 && tries == 0 && !r.body().contains("decommissioned")) continue; // try once without the JSON setting
+                if (r.code() != 200) { groqBusy(m, r); fail("groq thinking: " + m + " " + errText(r)); break; }
+                JsonObject msg = JsonParser.parseString(r.body()).getAsJsonObject().getAsJsonArray("choices").get(0).getAsJsonObject().getAsJsonObject("message");
+                String out = str(msg, "content").replaceAll("(?s)<think>.*?</think>", "").trim();
+                int a = out.indexOf('{'), b = out.lastIndexOf('}');
+                JsonObject o;
+                try { o = JsonParser.parseString(a >= 0 && b > a ? out.substring(a, b + 1) : out).getAsJsonObject(); }
+                catch (Exception ex) { o = new JsonObject(); o.addProperty("reply", out.length() > 200 ? "" : out); }
+                o.addProperty("heard", heard);
+                lastBrain = "Groq " + (wav != null ? "Whisper + " : "") + m;
+                if (cfg().getBoolean("log-timing", true)) plugin.getLogger().info("[commander-voice] Groq: " + (wav != null ? "heard in " + (t1 - t0) + " ms, " : "")
+                        + "thought in " + (System.currentTimeMillis() - t1) + " ms (" + m + ")");
+                return o;
+            }
+        }
+        return null;
     }
 
     // ================================================================ Gemini
@@ -860,12 +1036,14 @@ final class CommanderVoice implements Voice, VoicechatPlugin, Listener, CommandE
                 s.sendMessage("§5The Supreme Commander is testing his voice" + (key() == null ? " §c(no Gemini key yet: chat only)" : "") + "§5.");
             }
             case "models" -> {
-                textModel = null; ttsModel = null; thinkModes.clear(); blocked.clear(); listed = false; badText = false; badTts = false;
+                textModel = null; ttsModel = null; thinkModes.clear(); blocked.clear(); listed = false; badText = false; badTts = false; groqList = null;
                 s.sendMessage("§5It will look for the best Gemini models again on the next line.");
             }
             default -> {
                 s.sendMessage("§5Talking Supreme Commander: " + (on() ? "§aon" : "§coff (commander-voice.enabled)"));
-                s.sendMessage("§7Gemini key: " + (key() != null ? "§afound" : "§cmissing §7- paste it in plugins/OrbitalWolves/gemini-key.txt"));
+                s.sendMessage("§7Groq key (hearing + thinking): " + (groqKey() != null ? "§afound" : "§cmissing §7- plugins/OrbitalWolves/groq-key.txt (Gemini does it instead)"));
+                s.sendMessage("§7Gemini key (his voice): " + (key() != null ? "§afound" : "§cmissing §7- plugins/OrbitalWolves/gemini-key.txt (chat only)"));
+                if (lastBrain != null) s.sendMessage("§7Last answer by: §f" + lastBrain);
                 s.sendMessage("§7Voice chat: " + (api != null ? "§aconnected" : "§cnot connected (chat only)") + " §7· listening to §f" + listening.size() + "§7 player(s)");
                 s.sendMessage("§7Models: §f" + (textModel == null ? "auto" : textModel) + "§7 / §f" + (ttsModel == null ? "auto" : ttsModel));
                 if (lastError != null) s.sendMessage("§7Last problem: §c" + lastError);

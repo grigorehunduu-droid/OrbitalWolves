@@ -408,7 +408,10 @@ commander-voice:
   max-requests-per-minute: 12 # protects your Gemini quota
   text-model: gemini-3.5-flash-lite # thinks (hears you, answers), ~1 s. Backups are picked automatically. auto = pick by itself
   tts-model: gemini-3.8-flash-tts   # speaks. auto = the newest Gemini speech model. If Google removes one, it picks automatically
-  log-timing: true            # log how long each answer took (never what was said)
+  log-timing: true
+  use-groq: true              # if plugins/OrbitalWolves/groq-key.txt has a key: Groq hears + thinks (fast, free), Gemini only speaks
+  groq-hear-model: whisper-large-v3   # speech to text (good at Romanian)
+  groq-think-model: auto      # auto = best one your Groq key can use (gpt-oss-120b, llama-3.3-70b, ...)            # log how long each answer took (never what was said)
   voice: Algenib              # Gemini voice (Algenib = gravelly, Charon, Fenrir, Orus, Kore, Puck...)
   voice-style: "Say in a cold, deep, calm commanding voice:"
   temperature: 0.9

@@ -46,3 +46,7 @@ Made for **Paper 26.2**.
 With [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) on the server, the Supreme Commander talks. Players speak to him in proximity voice chat (or type `commander ...` near it); Google Gemini understands them and he answers out loud with a Gemini voice. His owner can give orders by voice (kill <player>, stop, follow, stay, guard).
 
 Put your own Gemini API key in `plugins/OrbitalWolves/gemini-key.txt` (the plugin creates the file). `/commandervoice` shows the status, `/commandervoice test` makes a Commander speak. Note: what players say near a Commander is sent to Google Gemini.
+
+### Groq (optional, recommended)
+
+Put a free Groq API key (https://console.groq.com/keys) in `plugins/OrbitalWolves/groq-key.txt`. The Supreme Commander then hears you with Whisper and thinks with a fast open model on Groq (about 1 second), and Gemini is only used for his voice. Without it, Gemini does everything (its free plan allows about 20 messages a day per model). Voice near the Commander is sent to Groq and Google.
