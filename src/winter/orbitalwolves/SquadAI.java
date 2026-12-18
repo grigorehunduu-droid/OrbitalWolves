@@ -1143,6 +1143,26 @@ final class SquadAI implements Listener {
         if (o != null) o.sendActionBar(Component.text("A Null became " + RANK[r] + "! (" + p.kills + " kills)", NamedTextColor.GOLD));
     }
 
+    /** After a restart: give a Null back its kills and the rank they earned (quietly). */
+    void restoreRank(NullRod.Pair p, int kills) {
+        p.kills = kills;
+        if (!cfg().getBoolean("ranks.enabled", true)) return;
+        int[] need = {0, cfg().getInt("ranks.veteran", 3), cfg().getInt("ranks.elite", 10), cfg().getInt("ranks.champion", 25)};
+        int r = 0;
+        for (int i = 1; i < need.length; i++) if (kills >= need[i]) r = i;
+        if (r == 0) return;
+        p.rank = r;
+        var maxHp = p.body.getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH);
+        if (maxHp != null) { maxHp.setBaseValue(maxHp.getBaseValue() * (1 + 0.25 * r)); p.body.setHealth(maxHp.getValue()); }
+        double dmg = p.damage >= 0 ? p.damage : plugin.getConfig().getDouble("null-rod.damage", 17.0);
+        p.damage = dmg + cfg().getDouble("ranks.damage-per-rank", 2.0) * r;
+        try {
+            Component name = p.body.customName();
+            if (cfg().getBoolean("ranks.show-in-name", true) && name != null && !p.wraith && !p.assassin)
+                p.body.customName(Component.text("[" + RANK[r] + "] ", r == 3 ? NamedTextColor.GOLD : r == 2 ? NamedTextColor.LIGHT_PURPLE : NamedTextColor.GRAY).append(name));
+        } catch (Throwable ignored) { }
+    }
+
     // ---------------------------------------------------------------- guard posts: Nulls on STAY attack strangers
 
     private final Map<UUID, Long> postWarn = new HashMap<>();

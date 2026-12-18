@@ -24,6 +24,7 @@ owners:
 owner-only-commands: [nullrod, scommander, wraith, nassassin, royalguard, realmguard, worker, commandervoice, sweapon, chunkload, filldispensers, ptrap]
 # Orbital Null Rod: summons fake players in max netherite that fight like dogs.
 null-rod:
+  remember-after-restart: true # your fighting Nulls, Commanders, Royal Guards, Supreme, Wraiths and Assassins come back after a restart (army-state.yml)
   # /nullrod invasion: dark sky, nether portals rise in a ring around you, a Null legion marches out, the portals crumble.
   invasion:
     portals: 6
