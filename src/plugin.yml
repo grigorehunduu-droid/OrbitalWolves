@@ -6,6 +6,10 @@ depend: [OrbitalPlus]
 softdepend: [voicechat, squaremap]
 description: Gives OrbitalPlus wolves armor, invisibility, strength and speed.
 commands:
+  haunt:
+    description: Herobrine haunts a player until they log out
+    usage: /haunt <player> | stop <player> | list
+    permission: orbitalwolves.haunt
   ptrap:
     description: Pearl trap refill (status, fill, on, off)
     usage: /ptrap [status|fill|on|off]

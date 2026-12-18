@@ -21,7 +21,7 @@ pearl-trap:
 owner-lock: true
 owners:
 - 00000000-0000-0000-0000-000000000000
-owner-only-commands: [nullrod, scommander, wraith, nassassin, royalguard, realmguard, worker, commandervoice, sweapon, chunkload, filldispensers, ptrap]
+owner-only-commands: [nullrod, scommander, wraith, nassassin, royalguard, realmguard, worker, commandervoice, sweapon, chunkload, filldispensers, ptrap, haunt]
 # Orbital Null Rod: summons fake players in max netherite that fight like dogs.
 null-rod:
   remember-after-restart: true # your fighting Nulls, Commanders, Royal Guards, Supreme, Wraiths and Assassins come back after a restart (army-state.yml)

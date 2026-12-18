@@ -36,6 +36,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         nullRod = new NullRod(this);
         nullRod.invasion = new Invasion(this, nullRod);
         army = new ArmyState(this, nullRod);
+        haunt = new Haunt(this);
         getServer().getPluginManager().registerEvents(nullRod, this);
         var nr = getCommand("nullrod");
         if (nr != null) { nr.setExecutor(nullRod); nr.setTabCompleter(nullRod); }
@@ -155,7 +156,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
      */
     private void lockToOwner() {
         java.util.List<String> cmds = getConfig().getStringList("owner-only-commands");
-        if (cmds.isEmpty()) cmds = java.util.List.of("nullrod", "scommander", "wraith", "nassassin", "royalguard", "realmguard", "worker", "commandervoice", "sweapon", "chunkload", "filldispensers", "ptrap");
+        if (cmds.isEmpty()) cmds = java.util.List.of("nullrod", "scommander", "wraith", "nassassin", "royalguard", "realmguard", "worker", "commandervoice", "sweapon", "chunkload", "filldispensers", "ptrap", "haunt");
         for (String name : cmds) {
             org.bukkit.command.PluginCommand pc = getCommand(name);
             if (pc == null) continue;
@@ -233,6 +234,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
     private Workers workers;
     private Object map;
     private ArmyState army;
+    private Haunt haunt;
 
     private NullRod nullRod;
     private SecretWeapons weapons;
@@ -244,6 +246,7 @@ public final class OrbitalWolves extends JavaPlugin implements Listener {
         if (map != null) try { map.getClass().getDeclaredMethod("shutdown").invoke(map); } catch (Throwable ignored) { }
         if (nullRod != null && nullRod.invasion != null) nullRod.invasion.shutdown();
         if (army != null) army.save(); // before the bots are removed below
+        if (haunt != null) haunt.shutdown();
         if (nullRod != null) { if (nullRod.guards != null) nullRod.guards.shutdown(); nullRod.legs.cleanupWater(); if (nullRod.tactics != null) nullRod.tactics.clearWebs(true); if (nullRod.voice != null) nullRod.voice.shutdown(); nullRod.supremeAI.cleanup(); nullRod.dismiss(null); }
     }
 
